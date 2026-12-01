@@ -605,5 +605,82 @@ class TestQuietRequestRecoveryIntegration(unittest.TestCase):
         w.page.evaluate.assert_called_once()
 
 
+
+class TestOssTransportSelector(unittest.TestCase):
+    def test_selection_persists_only_transport_and_legacy_config_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            app.save_config(path, {"quiet_api_mode": False, "start_flat": 7, "custom_field": "synthetic"})
+            app.persist_oss_transport(path, True)
+            self.assertTrue(app.load_config(path)["quiet_api_mode"])
+            self.assertEqual(app.load_config(path)["start_flat"], 7)
+            self.assertEqual(app.load_config(path)["custom_field"], "synthetic")
+            app.persist_oss_transport(path, False)
+            self.assertFalse(app.load_config(path)["quiet_api_mode"])
+            self.assertFalse(path.with_name("config.json.transport.tmp").exists())
+
+    def test_selection_can_be_saved_before_first_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            app.persist_oss_transport(path, True)
+            self.assertTrue(app.load_config(path)["quiet_api_mode"])
+            self.assertEqual(app.load_config(path)["pause_preset"], app.DEFAULT_CONFIG["pause_preset"])
+
+    def test_failed_atomic_save_keeps_previous_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            app.save_config(path, {"quiet_api_mode": False})
+            with patch.object(app.os, "replace", side_effect=OSError("synthetic failure")):
+                with self.assertRaises(OSError):
+                    app.persist_oss_transport(path, True)
+            self.assertFalse(app.load_config(path)["quiet_api_mode"])
+
+    def test_switch_does_not_modify_active_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            original = {"quiet_api_mode": False}
+            ui = SimpleNamespace(cfg=original, config_path=path,
+                                 quiet_api_var=Mock(), _transport_task_running=Mock(return_value=True),
+                                 _refresh_oss_transport_ui=Mock(), update_progress_label=Mock(), log=Mock())
+            ui.quiet_api_var.get.return_value = False
+            app.App._select_oss_transport(ui, True)
+            self.assertFalse(path.exists())
+            ui.quiet_api_var.set.assert_not_called()
+            ui._transport_task_running.return_value = False
+            app.App._select_oss_transport(ui, True)
+            self.assertTrue(app.load_config(path)["quiet_api_mode"])
+            self.assertFalse(original["quiet_api_mode"])
+            ui.quiet_api_var.set.assert_called_once_with(True)
+            ui.update_progress_label.assert_called_once()
+
+    def test_selected_segment_and_api_controls_update_together(self):
+        ui = SimpleNamespace(cfg={"pause_preset": "Обычно"}, vars={},
+                             quiet_api_var=Mock(), _transport_buttons={True: Mock(), False: Mock()},
+                             _transport_hint_var=Mock(), _transport_hint_label=Mock(), _api_speed_frame=Mock())
+        ui.quiet_api_var.get.return_value = True
+        ui._api_speed_frame.winfo_manager.return_value = ""
+        app.App._refresh_oss_transport_ui(ui)
+        self.assertTrue(ui._transport_buttons[True].configure.call_args.kwargs["text"].startswith("✓"))
+        self.assertFalse(ui._transport_buttons[False].configure.call_args.kwargs["text"].startswith("✓"))
+        self.assertIn("3 сек.", ui._transport_hint_var.set.call_args.args[0])
+        ui._api_speed_frame.pack.assert_called_once()
+        ui.quiet_api_var.get.return_value = False
+        ui._api_speed_frame.winfo_manager.return_value = "pack"
+        app.App._refresh_oss_transport_ui(ui)
+        ui._api_speed_frame.pack_forget.assert_called_once()
+        self.assertTrue(ui._transport_buttons[False].configure.call_args.kwargs["text"].startswith("✓"))
+
+    def test_incompatible_mode_is_explicit_and_not_silently_changed(self):
+        ui = SimpleNamespace(cfg={"quiet_api_mode": True}, vars={},
+                             quiet_api_var=Mock(), _transport_buttons={True: Mock(), False: Mock()},
+                             _transport_hint_var=Mock(), _transport_hint_label=Mock(), parser_mode_var=Mock())
+        ui.quiet_api_var.get.return_value = True
+        ui.parser_mode_var.get.return_value = "Полные сведения по объектам"
+        app.App._refresh_oss_transport_ui(ui)
+        self.assertIn("недоступен", ui._transport_hint_var.set.call_args.args[0])
+        ui.quiet_api_var.set.assert_not_called()
+        self.assertTrue(ui.cfg["quiet_api_mode"])
+
+
 if __name__ == "__main__":
     unittest.main()

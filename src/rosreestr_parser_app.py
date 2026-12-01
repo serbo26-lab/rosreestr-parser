@@ -427,6 +427,26 @@ def save_config(config_path: Path, cfg: dict[str, Any]) -> None:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
+def persist_oss_transport(config_path: Path, quiet: bool) -> None:
+    """Save only the transport preference; do not commit other unsaved UI fields."""
+    cfg = {}
+    if config_path.exists():
+        with config_path.open("r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("config.json не является JSON-объектом")
+    cfg["quiet_api_mode"] = bool(quiet)
+    # Atomic replacement preserves the previous settings if the write fails.
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config_path.with_name(config_path.name + ".transport.tmp")
+    try:
+        save_config(tmp, cfg)
+        os.replace(tmp, config_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def sanitize_loaded_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Мягкая миграция старых config.json после разделения ОСС и СНТ.
 
@@ -8992,6 +9012,98 @@ class App(tk.Tk):
             except Exception:
                 finish_init()
 
+    def _build_oss_transport_switch(self, parent) -> None:
+        """Two mutually exclusive, keyboard-accessible segments with native Tk colors."""
+        self.quiet_api_var = tk.BooleanVar(value=self.cfg.get("quiet_api_mode") is True)
+        self._transport_buttons = {}
+        outer = ttk.Frame(parent)
+        outer.pack(fill=tk.X, pady=(0, 10))
+        segment = tk.Frame(outer, background="#D7DEE8", padx=2, pady=2)
+        segment.pack(fill=tk.X)
+        segment.columnconfigure(0, weight=1, uniform="transport")
+        segment.columnconfigure(1, weight=1, uniform="transport")
+        for col, quiet in enumerate((True, False)):
+            btn = tk.Button(segment, command=lambda q=quiet: self._select_oss_transport(q),
+                            relief="flat", borderwidth=0, highlightthickness=2,
+                            highlightcolor="#1D4ED8", padx=10, pady=7,
+                            font=("Segoe UI", 10), justify="left", anchor="w",
+                            takefocus=True, cursor="hand2")
+            btn.grid(row=0, column=col, sticky="nsew", padx=(0, 1) if col == 0 else (1, 0))
+            btn.bind("<Return>", lambda _event, q=quiet: (self._select_oss_transport(q), "break")[1])
+            btn.bind("<Left>", lambda _event: (self._select_oss_transport(True), self._transport_buttons[True].focus_set(), "break")[-1])
+            btn.bind("<Right>", lambda _event: (self._select_oss_transport(False), self._transport_buttons[False].focus_set(), "break")[-1])
+            self._transport_buttons[quiet] = btn
+        self._transport_hint_var = tk.StringVar(value="")
+        self._transport_hint_label = ttk.Label(outer, textvariable=self._transport_hint_var,
+                                               foreground="#555555", wraplength=1000)
+        self._transport_hint_label.pack(anchor="w", pady=(4, 0))
+        self._refresh_oss_transport_ui()
+
+    def _transport_task_running(self) -> bool:
+        worker = getattr(self, "worker", None)
+        return bool(worker and worker.is_alive() and not getattr(worker, "idle", False))
+
+    def _select_oss_transport(self, quiet: bool) -> None:
+        if self._transport_task_running() or self.quiet_api_var.get() == quiet:
+            return
+        try:
+            persist_oss_transport(self.config_path, quiet)
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"Не удалось сохранить режим парсинга: {exc}")
+            return
+        self.cfg = dict(self.cfg, quiet_api_mode=quiet)
+        self.quiet_api_var.set(quiet)
+        self._refresh_oss_transport_ui()
+        self.update_progress_label()
+        self.log("Выбран и сохранён режим: " + ("Тихий (API)" if quiet else "Визуальный (ручной)"))
+
+    def _refresh_oss_transport_ui(self, *_args) -> None:
+        if not hasattr(self, "_transport_buttons"):
+            return
+        selected = self.quiet_api_var.get()
+        for quiet, btn in self._transport_buttons.items():
+            active = quiet == selected
+            heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
+            subtitle = "Фактические доли, возможны ожидания лимитов" if quiet else "Имитирует ручные действия в браузере"
+            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
+            btn.configure(text=("✓  " if active else "     ") + heading + "\n" + subtitle,
+                          font=("Segoe UI", 10, "bold" if active else "normal"),
+                          background=bg, foreground=fg, disabledforeground=fg,
+                          activebackground="#1D4ED8" if active else "#E2E8F0",
+                          activeforeground=fg, highlightbackground=bg)
+        if hasattr(self, "_api_speed_frame"):
+            frame = self._api_speed_frame
+            if selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X, pady=(6, 0))
+            elif not selected and frame.winfo_manager():
+                frame.pack_forget()
+        if selected:
+            cfg = dict(self.cfg, quiet_api_mode=True)
+            if hasattr(self, "parser_mode_var"):
+                cfg["parser_mode"] = PARSER_MODES.get(self.parser_mode_var.get(), "oss")
+            if hasattr(self, "oss_export_format_var"):
+                cfg["oss_export_format"] = OSS_EXPORT_FORMATS.get(self.oss_export_format_var.get(), "burmistr")
+            if hasattr(self, "include_unnumbered_var"):
+                cfg["include_unnumbered_house_objects"] = self.include_unnumbered_var.get()
+            if hasattr(self, "pause_preset_var"):
+                cfg["pause_preset"] = self.pause_preset_var.get()
+            for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
+                if key in self.vars:
+                    cfg[key] = self.vars[key].get()
+            if not quiet_api_enabled(cfg):
+                hint = "Для выбранного формата или задачи тихий режим недоступен. Выберите визуальный режим."
+                color = "#B45309"
+            else:
+                hint = (f"Интервал API: {quiet_api_interval(cfg):g} сек.  •  "
+                        f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
+                        f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+                color = "#555555"
+        else:
+            hint = "Работа через видимый браузер. Настройки тихого API не применяются."
+            color = "#555555"
+        self._transport_hint_var.set(hint)
+        self._transport_hint_label.configure(foreground=color)
+
     def _refresh_oss_mode_ui(self, *_args) -> None:
         mode_label = getattr(self, "parser_mode_var", tk.StringVar(value="Реестр для ОСС")).get()
         show_format = mode_label in {"Реестр для ОСС", "Реестр по списку кадастровых номеров"}
@@ -9065,6 +9177,7 @@ class App(tk.Tk):
 
         if hasattr(self, "parser_mode_hint_var"):
             self.parser_mode_hint_var.set(hint)
+        self._refresh_oss_transport_ui()
 
     def _add_labeled_entry(self, parent, row: int, label: str, key: str, *, var_map: dict[str, tk.StringVar], width: int = 60, browse: str | None = None, browse_func: Callable[[str, str], None] | None = None, readonly: bool = False) -> ttk.Entry:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -9101,6 +9214,7 @@ class App(tk.Tk):
         self._build_home_ui(home_tab)
 
         frm = parser_tab
+        self._build_oss_transport_switch(frm)
 
         title = ttk.Label(frm, text="ОСС / МКД — парсинг", font=("Segoe UI", 14, "bold"))
         title.pack(anchor="w", pady=(0, 8))
@@ -9225,8 +9339,6 @@ class App(tk.Tk):
         self.include_unnumbered_var = tk.BooleanVar(value=bool(self.cfg.get("include_unnumbered_house_objects", False)))
         self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Поиск помещений без номеров: голый адрес дома после диапазона", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
-        self.quiet_api_var = tk.BooleanVar(value=self.cfg.get("quiet_api_mode") is True)
-        ttk.Checkbutton(advanced_grid, text="Тихий режим API (экспериментальный, ОСС/Burmistr и только КН)", variable=self.quiet_api_var, command=self.update_progress_label).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
         ttk.Checkbutton(advanced_grid, text="Автоимя итогового файла по адресу дома", variable=self.auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
@@ -9280,8 +9392,7 @@ class App(tk.Tk):
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
             self.bind_editable_widget(opt_entry)
-        api_speed = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
-        api_speed.pack(fill=tk.X, pady=(6, 0))
+        api_speed = self._api_speed_frame = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
         ttk.Label(api_speed, text="Интервал после ответа: Быстро 2 / Обычно 3 / Медленно 5 сек.").grid(row=0, column=0, columnspan=2, sticky="w")
         for idx, (label, key) in enumerate([
             ("Интервал API, сек (только Пользовательский; от 2)", "quiet_api_interval_seconds"),
@@ -9296,6 +9407,10 @@ class App(tk.Tk):
             self.bind_editable_widget(entry)
         ttk.Label(api_speed, text="При временном лимите очередь ожидает; число повторов не ограничено. Retry-After учитывается.").grid(row=4, column=0, columnspan=2, sticky="w")
         self._bind_speed_controls(self.pause_preset_var, self.vars)
+        for var in (self.pause_preset_var, self.oss_export_format_var, self.include_unnumbered_var,
+                    self.vars["quiet_api_interval_seconds"], self.vars["quiet_limit_initial_seconds"],
+                    self.vars["quiet_limit_repeat_seconds"]):
+            var.trace_add("write", self._refresh_oss_transport_ui)
         self._refresh_oss_mode_ui()
 
         buttons = ttk.Frame(frm)
@@ -11187,6 +11302,9 @@ class App(tk.Tk):
         self.log(f"Профиль сохранён: {path}")
 
     def load_profile(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Завершите текущую задачу перед загрузкой профиля.")
+            return
         selected = self.profile_var.get().strip() if hasattr(self, "profile_var") else ""
         path: Path | None = None
         if selected:
@@ -11205,7 +11323,8 @@ class App(tk.Tk):
                 raise ValueError("Профиль не является JSON-объектом")
             # Legacy profiles stored the former on-by-default value.
             # A profile saved after the migration retains the user's explicit choice.
-            self.cfg.update(migrate_legacy_address_variants(cfg))
+            persist_oss_transport(self.config_path, cfg.get("quiet_api_mode") is True)
+            self.cfg = dict(self.cfg, **migrate_legacy_address_variants(cfg))
             for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
                 self.cfg[key] = cfg.get(key, DEFAULT_CONFIG[key])
             for key, var in self.vars.items():
@@ -11247,6 +11366,8 @@ class App(tk.Tk):
             self.pause_preset_var.set(self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно")))
             if hasattr(self, "snt_pause_preset_var"):
                 self.snt_pause_preset_var.set(self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно")))
+            self._refresh_oss_transport_ui()
+            self.update_progress_label()
             self.refresh_profiles()
             self.profile_var.set(path.stem)
             self.log(f"Профиль загружен: {path}")
@@ -11364,7 +11485,7 @@ class App(tk.Tk):
         cad_path = str(cfg.get("cadastral_queue_file_path") or "").strip()
 
         if cfg.get("quiet_api_mode") and not quiet_api_enabled(cfg):
-            messagebox.showwarning(APP_TITLE, "Тихий режим пока доступен только для нумерованных помещений ОСС/Burmistr и режима «Кадастровые номера». Для других задач или поиска без номеров снимите флажок тихого режима.")
+            messagebox.showwarning(APP_TITLE, "Тихий режим пока доступен только для нумерованных помещений ОСС/Burmistr и режима «Кадастровые номера». Для других задач или поиска без номеров выберите визуальный режим в верхней части вкладки.")
             return False
         if mode == "cad_queue":
             if not cad_path:
@@ -11607,6 +11728,10 @@ class App(tk.Tk):
         worker_active = bool(self.worker and self.worker.is_alive())
         paused = worker_active and not self.pause_event.is_set()
         idle = worker_active and bool(getattr(self.worker, "idle", False))
+        for btn in getattr(self, "_transport_buttons", {}).values():
+            state = "disabled" if worker_active and not idle else "normal"
+            if str(btn.cget("state")) != state:
+                btn.configure(state=state)
 
         pause_text = "Продолжить" if paused else "Пауза"
         for name in ("pause_btn", "snt_pause_btn"):
