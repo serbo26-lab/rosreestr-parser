@@ -2392,8 +2392,21 @@ class QuietApiError(RuntimeError):
     """Stop the experimental task without retrying, marking done or bypassing restrictions."""
 
 
-class QuietApiRateLimit(QuietApiError):
-    """The service explicitly signalled a request limit; no automatic retry."""
+class QuietApiTemporaryError(QuietApiError):
+    """A temporary failure of a read-only request; Retry-After is seconds."""
+
+    def __init__(self, message: str, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class QuietApiRateLimit(QuietApiTemporaryError):
+    """The service explicitly signalled a request limit."""
+
+
+def quiet_retry_after(value: Any) -> int | None:
+    # Browser returns only a sanitized numeric delay, never raw headers.
+    return value if type(value) is int and value >= 0 else None
 
 
 def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
@@ -5850,8 +5863,6 @@ class ParserWorker(threading.Thread):
                         self.log(f"Тихий режим остановлен: {e} Текущий номер не отмечен обработанным. Проверьте браузер и ограничения сервиса перед новым запуском.")
                         self.metrics["Остановок тихого режима"] = self.metrics.get("Остановок тихого режима", 0) + 1
                         limited = isinstance(e, QuietApiRateLimit)
-                        if limited:
-                            self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
                         if self.excel:
                             self.excel.append_error(str(flat), primary_address, "Лимит Росреестра" if limited else "Тихий режим остановлен", str(e))
                         break
@@ -7154,6 +7165,49 @@ class ParserWorker(threading.Thread):
 
 
     def quiet_request(self, path: str, params: dict[str, Any]) -> Any:
+        """Retry only this read-only request, not the apartment or previous cards."""
+        if path not in {QUIET_SEARCH_PATH, QUIET_CARD_PATH}:
+            raise QuietApiError("API: неизвестный маршрут.")
+        # Existing settings are respected within conservative bounds in API mode.
+        limit_retries = max(0, min(3, int(self.cfg.get("rate_limit_retry_count", 12))))
+        transient_retries = max(0, min(2, int(self.cfg.get("retry_count", 3)) - 1))
+        limit_hits = transient_hits = 0
+        # A combined bound prevents alternating errors from extending the loop indefinitely.
+        for _ in range(1 + limit_retries + transient_retries):
+            try:
+                payload = self._quiet_request_once(path, params)
+                if limit_hits or transient_hits:
+                    self.log("  API: ответ получен, продолжаю текущий номер.")
+                return payload
+            except QuietApiTemporaryError as e:
+                limited = isinstance(e, QuietApiRateLimit)
+                if limited:
+                    limit_hits += 1
+                    self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
+                    if limit_hits > limit_retries:
+                        raise QuietApiRateLimit("Росреестр продолжает ограничивать обращения. Повторы исчерпаны; сохранён прогресс.", e.retry_after) from None
+                    base = max(900, float(self.cfg.get("rate_limit_pause_seconds", 10) or 0))
+                    delay = max(base * (2 ** (limit_hits - 1)), e.retry_after or 0)
+                    attempt, total = limit_hits, limit_retries
+                    reason = "Ожидание снятия лимита Росреестра"
+                else:
+                    transient_hits += 1
+                    self.metrics["Временных ошибок API"] = self.metrics.get("Временных ошибок API", 0) + 1
+                    if transient_hits > transient_retries:
+                        raise QuietApiError("API временно недоступно; повторы исчерпаны. Сохранён прогресс.") from None
+                    base = max(30, float(self.cfg.get("retry_delay_seconds", 5) or 0))
+                    delay = max(base * (2 ** (transient_hits - 1)), e.retry_after or 0)
+                    attempt, total = transient_hits, transient_retries
+                    reason = "Ожидание восстановления API"
+                if delay > 3600:
+                    raise QuietApiError(f"{reason}: требуется пауза более часа. Продолжите вручную не раньше указанного сервером срока ({int(delay)} сек.).") from None
+                self.log(f"  {e} {reason}: {int(delay)} сек.; повтор {attempt}/{total}.")
+                if not self.controlled_sleep(delay, log_every=30, reason=reason):
+                    raise StopRequested("Остановка во время ожидания API") from None
+                # No requests during the wait; recheck authorization and CAPTCHA before any retry.
+        raise QuietApiError("API: исчерпаны допустимые повторы.")
+
+    def _quiet_request_once(self, path: str, params: dict[str, Any]) -> Any:
         """Same-origin sequential read-only calls inside the existing manually authorized page."""
         if path not in {QUIET_SEARCH_PATH, QUIET_CARD_PATH}:
             raise QuietApiError("API: неизвестный маршрут.")
@@ -7161,8 +7215,10 @@ class ParserWorker(threading.Thread):
             raise StopRequested("Остановка до API-запроса")
         if self.page is None:
             raise QuietApiError("Браузер закрыт.")
-        if self.detect_captcha() or self.is_login_page() or self.detect_rate_limit():
-            raise QuietApiError("В браузере требуется авторизация, капча или обнаружен лимит.")
+        if self.detect_captcha() or self.is_login_page():
+            raise QuietApiError("В браузере требуется авторизация или капча.")
+        if self.detect_rate_limit():
+            raise QuietApiRateLimit("В браузере обнаружен лимит обращений.")
         previous = getattr(self, "_quiet_last_request", None)
         if previous is not None:
             remaining = QUIET_MIN_INTERVAL_SECONDS - (time.monotonic() - previous)
@@ -7200,13 +7256,22 @@ class ParserWorker(threading.Thread):
                                         error.error.toLowerCase().includes("превышен лимит обращений");
                                 } catch (_) {}
                             }
-                            return {status: response.status, limited};
+                            const retry = response.headers.get("Retry-After");
+                            let retryAfter = null;
+                            if (retry && /^\d+$/.test(retry.trim())) {
+                                const seconds = Number(retry);
+                                if (Number.isSafeInteger(seconds)) retryAfter = seconds;
+                            } else if (retry) {
+                                const deadline = Date.parse(retry);
+                                if (Number.isFinite(deadline)) retryAfter = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+                            }
+                            return {status: response.status, limited, retryAfter};
                         }
                         if (!isJson)
                             return {status: response.status, invalid: true};
                         return {status: response.status, payload: await response.json()};
-                    } catch (_) {
-                        return {status: 0};
+                    } catch (error) {
+                        return {status: 0, timeout: error?.name === "AbortError"};
                     } finally {
                         clearTimeout(timer);
                     }
@@ -7218,13 +7283,20 @@ class ParserWorker(threading.Thread):
             raise QuietApiError("API-запрос не завершён: браузер или сеть недоступны.") from None
         if not self.wait_control():
             raise StopRequested("Остановка после API-запроса")
-        if self.detect_captcha() or self.is_login_page() or self.detect_rate_limit():
-            raise QuietApiError("В браузере требуется ручное действие или обнаружен лимит.")
+        if self.detect_captcha() or self.is_login_page():
+            raise QuietApiError("В браузере требуется ручная авторизация или ввод капчи.")
         if not isinstance(result, dict) or type(result.get("status")) is not int:
             raise QuietApiError("API: неизвестный ответ транспорта.")
         status = result["status"]
-        if status == 429 or (status != 200 and result.get("limited") is True):
-            raise QuietApiRateLimit(f"Росреестр ограничил обращения (HTTP {status}). Продолжите вручную после снятия ограничения; автоматического повтора нет.")
+        retry_after = quiet_retry_after(result.get("retryAfter"))
+        if status == 429 or (status == 503 and result.get("limited") is True):
+            raise QuietApiRateLimit(f"Росреестр ограничил обращения (HTTP {status}).", retry_after)
+        if status in {401, 403}:
+            raise QuietApiError(f"API: HTTP {status}, требуется ручная проверка доступа.")
+        if self.detect_rate_limit():
+            raise QuietApiRateLimit("В браузере обнаружен лимит обращений.", retry_after)
+        if status in {500, 502, 503, 504} or (status == 0 and result.get("timeout") is True):
+            raise QuietApiTemporaryError(f"API: временная ошибка (HTTP {status}).", retry_after)
         if status != 200 or result.get("invalid") or "payload" not in result:
             raise QuietApiError(f"API: HTTP {status}, не получен ожидаемый JSON. Не повторяем запрос автоматически.")
         return result["payload"]

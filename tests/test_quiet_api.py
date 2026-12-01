@@ -143,7 +143,7 @@ class TestQuietTransport(unittest.TestCase):
         self.assertEqual(w.page.evaluate.call_count, 1)
 
     def test_blocks_and_non_json_never_retry_or_fall_back(self):
-        for response in ({"status": 401}, {"status": 403}, {"status": 429}, {"status": 500},
+        for response in ({"status": 401}, {"status": 403},
                          {"status": 200, "invalid": True}, {"status": 0}, None):
             w = worker_shell()
             w.page = SimpleNamespace(evaluate=Mock(return_value=response))
@@ -404,21 +404,75 @@ class TestQuietInactiveEmptyCard(unittest.TestCase):
 
 
 class TestQuietLimitReporting(unittest.TestCase):
-    def test_explicit_limit_is_distinct_and_never_retried(self):
+    def test_explicit_limit_retries_same_request_after_wait(self):
         for result in ({"status": 429}, {"status": 503, "limited": True}):
             w = worker_shell()
-            w.page = SimpleNamespace(evaluate=Mock(return_value=result))
-            with self.assertRaises(app.QuietApiRateLimit):
-                w.quiet_request(app.QUIET_CARD_PATH, {})
-            w.page.evaluate.assert_called_once()
+            w.page = SimpleNamespace(evaluate=Mock(side_effect=[result, {"status": 200, "payload": []}]))
+            self.assertEqual(w.quiet_request(app.QUIET_CARD_PATH, {"cadNumbers": [C1]}), [])
+            self.assertEqual(w.page.evaluate.call_count, 2)
+            self.assertEqual(w.page.evaluate.call_args_list[0].args[1], w.page.evaluate.call_args_list[1].args[1])
+            waits = [c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")]
+            self.assertEqual(waits, [900])
+            self.assertEqual(w.metrics["Лимитов Росреестра"], 1)
 
-    def test_generic_service_unavailability_is_not_reported_as_limit(self):
+    def test_retry_after_is_respected(self):
         w = worker_shell()
-        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 503, "limited": False}))
-        with self.assertRaises(app.QuietApiError) as raised:
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[
+            {"status": 503, "limited": True, "retryAfter": 1200}, {"status": 200, "payload": []}]))
+        w.quiet_request(app.QUIET_CARD_PATH, {})
+        self.assertIn(1200, [c.args[0] for c in w.controlled_sleep.call_args_list])
+
+    def test_limit_retries_are_bounded(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 503, "limited": True}))
+        with self.assertRaises(app.QuietApiRateLimit):
             w.quiet_request(app.QUIET_CARD_PATH, {})
-        self.assertNotIsInstance(raised.exception, app.QuietApiRateLimit)
+        self.assertEqual(w.page.evaluate.call_count, 4)
+        self.assertEqual(w.metrics["Лимитов Росреестра"], 4)
+        self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")], [900, 1800, 3600])
+
+    def test_stop_during_backoff_never_retries(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429}))
+        w.controlled_sleep.return_value = False
+        with self.assertRaises(app.StopRequested):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
         w.page.evaluate.assert_called_once()
+
+    def test_generic_service_unavailability_recovers_without_counting_limit(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[{"status": 503, "limited": False}, {"status": 200, "payload": []}]))
+        self.assertEqual(w.quiet_request(app.QUIET_CARD_PATH, {}), [])
+        self.assertNotIn("Лимитов Росреестра", w.metrics)
+        self.assertEqual(w.metrics["Временных ошибок API"], 1)
+        self.assertIn(30, [c.args[0] for c in w.controlled_sleep.call_args_list])
+
+    def test_auth_failure_during_retry_does_not_send_another_request(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429}))
+        def sleep(*args, **kwargs):
+            w.is_login_page = lambda: True
+            return True
+        w.controlled_sleep.side_effect = sleep
+        with self.assertRaises(app.QuietApiError):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        w.page.evaluate.assert_called_once()
+
+    def test_zero_configured_limit_retries_stops(self):
+        w = worker_shell()
+        w.cfg["rate_limit_retry_count"] = 0
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429}))
+        with self.assertRaises(app.QuietApiRateLimit):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        w.page.evaluate.assert_called_once()
+
+    def test_long_server_retry_after_does_not_get_shortened(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429, "retryAfter": 7200}))
+        with self.assertRaises(app.QuietApiError):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        w.page.evaluate.assert_called_once()
+        w.controlled_sleep.assert_not_called()
 
 
 if __name__ == "__main__":
