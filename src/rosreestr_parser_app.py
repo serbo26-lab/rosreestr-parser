@@ -31,7 +31,7 @@ import subprocess
 import zipfile
 from copy import copy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -227,6 +227,7 @@ DEFAULT_CONFIG = {
     "address_prefix": "г Город ул Улица д 1 кв",
     "search_numbered_units": True,
     "try_address_variants": False,
+    "quiet_api_mode": False,
     "strict_street_match": False,
     "strict_house_match": True,
     "include_unnumbered_house_objects": False,
@@ -313,6 +314,9 @@ class RightInfo:
     right_type: str
     reg_number: str
     reg_date: str
+    api_share: str | None = None  # None: обычный режим; '.': неизвестно
+    share_source: str = ""
+    api_ownership_form: str | None = None
 
 
 class RateLimitError(RuntimeError):
@@ -337,6 +341,7 @@ class ObjectInfo:
     cadastral_cost: str
     rights: list[RightInfo]
     raw_text: str = ""
+    from_quiet_api: bool = False
 
 
 
@@ -2353,11 +2358,201 @@ def aux_purpose_value(info: ObjectInfo) -> str:
     return info.purpose or ""
 
 
+
+# ----------------------------- experimental quiet transport -----------------------------
+QUIET_ORIGIN = "https://lk.rosreestr.ru"
+QUIET_SEARCH_PATH = "/account-back/address/search"
+QUIET_CARD_PATH = "/account-back/on"
+QUIET_MIN_INTERVAL_SECONDS = 2.0
+API_SHARE_MARKER = "Источник: Росреестр API (part)"
+API_TYPE_SHARE_MARKER = "Источник: вид права Росреестра API"
+API_UNKNOWN_SHARE_MARKER = "Источник: Росреестр API; доля не установлена"
+QUIET_OBJECT_TYPES = {
+    "002001001000": "Земельный участок",
+    "002001002000": "Здание",
+    "002001003000": "Помещение",
+    "002001004000": "Сооружение",
+    "002001005000": "Объект незавершенного строительства",
+    "002001006000": "Предприятие как имущественный комплекс",
+    "002001008000": "Единый недвижимый комплекс",
+    "002001009000": "Машино-место",
+    "002001010000": "Иной объект недвижимости",
+}
+QUIET_ROOM_PURPOSES = {"206001000000": "Нежилое", "206002000000": "Жилое"}
+QUIET_OWNERSHIP_FORMS = {
+    "01": "Частная", "02": "Государственная федеральная",
+    "03": "Государственная субъекта РФ", "04": "Муниципальная",
+    "05": "Иная публичная",
+}
+
+
+class QuietApiError(RuntimeError):
+    """Stop the experimental task without retrying, marking done or bypassing restrictions."""
+
+
+def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
+    mode = str(cfg.get("parser_mode") or "oss")
+    return (
+        cfg.get("quiet_api_mode") is True
+        and mode in {"oss", "cadastral"}
+        and not cfg.get("include_unnumbered_house_objects", False)
+        and (mode != "oss" or str(cfg.get("oss_export_format") or "burmistr") == "burmistr")
+    )
+
+
+def quiet_api_search_rows(payload: Any) -> list[dict[str, Any]]:
+    """An empty valid list is not-found; malformed responses must never be treated as empty."""
+    if not isinstance(payload, list):
+        raise QuietApiError("API поиска: неизвестная структура ответа.")
+    rows = []
+    statuses: dict[str, bool] = {}
+    for item in payload:
+        if not isinstance(item, dict):
+            raise QuietApiError("API поиска: некорректная запись.")
+        cad, address, actual = item.get("cadnum"), item.get("full_name"), item.get("actual")
+        if (
+            not isinstance(cad, str) or not re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", cad)
+            or not isinstance(address, str) or not address.strip()
+            or type(actual) is not bool
+            or not isinstance(item.get("type"), str) or not item["type"]
+        ):
+            raise QuietApiError("API поиска: отсутствует КН, адрес, тип или статус.")
+        if cad in statuses and statuses[cad] != actual:
+            raise QuietApiError("API поиска: противоречивый статус одного КН.")
+        statuses[cad] = actual
+        rows.append({"cad": cad, "text": f"{address} {cad}", "actual": actual, "api_type": item["type"]})
+    return rows
+
+
+def quiet_api_date(value: Any) -> str:
+    """The service sends UTC epoch milliseconds, not a local-time timestamp."""
+    if value is None or value == "":
+        return ""
+    if type(value) is not int:
+        raise QuietApiError("API карточки: неизвестный формат даты.")
+    try:
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc).strftime("%d.%m.%Y")
+    except (ValueError, OverflowError, OSError):
+        raise QuietApiError("API карточки: некорректная дата.") from None
+
+
+def quiet_api_right(record: Any) -> RightInfo | None:
+    if not isinstance(record, dict) or not isinstance(record.get("rightTypeDesc"), str):
+        raise QuietApiError("API карточки: неизвестная структура права.")
+    description = record["rightTypeDesc"].strip()
+    if not description:
+        raise QuietApiError("API карточки: отсутствует вид права.")
+    rt = normalize_text(description)
+    if "собствен" not in rt:
+        return None
+    if "совмест" in rt:
+        kind = "Общая совместная собственность"
+    elif "долев" in rt:
+        kind = "Общая долевая собственность"
+    elif rt == "собственность":
+        kind = "Собственность"
+    else:
+        raise QuietApiError("API карточки: неизвестный вид собственности.")
+    number = record.get("rightNumber")
+    if not isinstance(number, str) or not number.strip() or not re.search(r"\d", number):
+        raise QuietApiError("API карточки: отсутствует номер зарегистрированного права.")
+    part = record.get("part")
+    fraction = parse_fraction_share(part) if isinstance(part, str) else None
+    valid = fraction is not None and 0 < fraction <= 1
+    form = QUIET_OWNERSHIP_FORMS.get(str(record.get("ownershipType") or ""), "")
+    if "совмест" in rt:
+        share, source = "1/1", "type"
+        if part is not None and not (valid and fraction == 1):
+            source = "joint-conflict"
+    elif valid:
+        share, source = f"{fraction.numerator}/{fraction.denominator}", "api"
+    elif "долев" not in rt and part is None:
+        share, source = "1/1", "type"
+    else:
+        share, source = ".", "unknown"
+    if kind == "Собственность" and valid and fraction != 1:
+        source = "api-conflict"
+    return RightInfo(kind, clean_reg_number(number), quiet_api_date(record.get("rightRegDate")),
+                     api_share=share, share_source=source, api_ownership_form=form)
+
+
+def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
+                   search_address: str, *, strict_street: bool, strict_house: bool) -> ObjectInfo:
+    if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+        raise QuietApiError("API карточки: неизвестная структура ответа.")
+    elements = payload["elements"]
+    if type(payload.get("count")) is not int or payload["count"] != 1 or len(elements) != 1:
+        raise QuietApiError("API карточки: ожидается ровно один объект; требуется проверка.")
+    obj = elements[0]
+    if not isinstance(obj, dict) or obj.get("cadNumber") != candidate.get("cad"):
+        raise QuietApiError("API карточки: кадастровый номер не подтверждён.")
+    status = obj.get("status")
+    if not isinstance(status, str) or not status.strip() or type(candidate.get("actual")) is not bool:
+        raise QuietApiError("API карточки: статус не подтверждён.")
+    current = status == "1"
+    if current != candidate["actual"]:
+        raise QuietApiError("API карточки: статус расходится с выдачей поиска.")
+    object_type = QUIET_OBJECT_TYPES.get(str(obj.get("objType") or ""))
+    address_data = obj.get("address")
+    address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
+    if not object_type or not isinstance(address, str) or not address.strip():
+        raise QuietApiError("API карточки: отсутствует тип объекта или читаемый адрес.")
+    if not address_matches(search_address, address, flat, strict_street=strict_street,
+                           strict_house=strict_house, allow_unit_without_marker=False):
+        raise QuietApiError("API карточки: адрес или номер помещения не совпадает с заданием.")
+    rights_data = obj.get("rights")
+    if not isinstance(rights_data, list):
+        raise QuietApiError("API карточки: список прав отсутствует или неполон.")
+    rights = []
+    for record in rights_data:
+        right = quiet_api_right(record)
+        if right is not None:
+            rights.append(right)
+    area = obj.get("area")
+    if area is not None and not isinstance(area, (str, int, float)):
+        raise QuietApiError("API карточки: неизвестный формат площади.")
+    return ObjectInfo(
+        flat_no=flat, area=str(area) if area not in (None, "") else ".",
+        cadastral_number=obj["cadNumber"],
+        ownership_form=QUIET_OWNERSHIP_FORMS.get(str(obj.get("ownershipType") or ""), ""),
+        address=address, object_type=object_type, status="Актуально" if current else "Погашено",
+        purpose=QUIET_ROOM_PURPOSES.get(str(obj.get("purpose") or ""), ""),
+        floor=str(obj.get("levelFloor") or obj.get("floor") or ""),
+        cadastral_cost=str(obj.get("cadCost") or ""), rights=rights, from_quiet_api=True,
+    )
+
+
+def quiet_share_warning(rows: list[RightInfo]) -> str:
+    from fractions import Fraction
+    if not rows:
+        return "API не подтвердило зарегистрированные права и доли."
+    if any(r.share_source in {"unknown", "api-conflict", "joint-conflict"} for r in rows):
+        return "API не подтвердило все доли или доля противоречит виду права; требуется проверка."
+    joint_flags = ["совмест" in normalize_text(r.right_type) for r in rows]
+    if all(joint_flags):
+        return ""
+    if any(joint_flags):
+        return "Смешанная совместная и долевая собственность; требуется ручная проверка."
+    fractions = [parse_fraction_share(r.api_share) for r in rows]
+    if any(f is None for f in fractions) or sum(fractions, Fraction(0, 1)) != Fraction(1, 1):
+        return "Сумма долей по сведениям API не равна 1/1; исходные доли сохранены."
+    return ""
+
+
+def api_verified_share_cell(ws, row_idx: int, share_col: int | None) -> bool:
+    if not share_col:
+        return False
+    cell = ws.cell(row_idx, share_col)
+    return bool(cell.comment and cell.comment.text.startswith(API_SHARE_MARKER))
+
+
 def share_for_right(right: RightInfo, all_rights: list[RightInfo]) -> tuple[str, str]:
     """Возвращает (признак совместной, доля)."""
     rt = normalize_text(right.right_type)
     if "совмест" in rt:
         return "да", "1/1"
+    if right.api_share is not None:
+        return "", right.api_share
     if "общ" in rt and "долев" in rt:
         dolevaya_count = sum(1 for r in all_rights if "общ" in normalize_text(r.right_type) and "долев" in normalize_text(r.right_type))
         return "", f"1/{max(dolevaya_count, 1)}"
@@ -2646,6 +2841,8 @@ def should_skip_old_share_override(ws, header_row: int, cols: dict[str, int | No
     При разворачивании нескольких старых собственников правило не применяется:
     там старые доли нужны для корректного разбиения.
     """
+    if api_verified_share_cell(ws, target_row, cols.get("share")):
+        return True
     if expanded:
         return False
     share_col = cols.get("share")
@@ -2743,7 +2940,12 @@ def highlight_reconcile_rows(ws, rows: list[int], *, share_col: int | None = Non
             cell = ws.cell(row_idx, share_col)
             if reason:
                 try:
-                    cell.comment = Comment(reason, "RosreestrParser")
+                    previous = cell.comment.text if cell.comment else ""
+                    if previous.startswith((API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER)):
+                        message = previous if reason in previous else previous + "\n" + reason
+                    else:
+                        message = reason
+                    cell.comment = Comment(message, "RosreestrParser")
                 except Exception:
                     pass
 
@@ -4017,6 +4219,11 @@ def reconcile_registries(
             if transfer_shares and rec.share and cols.get("share") and "совместная собственность" not in match_type:
                 if should_skip_old_share_override(ws, header_row, cols, target_row, flat, rec.share, expanded=bool(should_expand and len(chosen) > 1)):
                     share_note = f"; доля из старого реестра {rec.share} не перенесена, сохранена доля Росреестра {ws.cell(target_row, cols.get('share')).value}"
+                    if api_verified_share_cell(ws, target_row, cols.get("share")) and parse_fraction_share(rec.share) != parse_fraction_share(ws.cell(target_row, cols["share"]).value):
+                        reason = "Доля старого реестра отличается от подтверждённой доли API. Сохранена доля Росреестра."
+                        ambiguous.append([target_row, flat, reg_raw, "", reason, ""])
+                        highlight_reconcile_rows(ws, [target_row], share_col=cols["share"], reason=reason)
+                        stats["ambiguous"] += 1
                 else:
                     share_staged = True
 
