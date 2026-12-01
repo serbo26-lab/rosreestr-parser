@@ -11482,9 +11482,10 @@ class App(tk.Tk):
             ):
                 task_id = getattr(worker, "completed_task_id", 0)
                 self._prompted_close_task_id = task_id
+                task_status = "Очередь прервана, сохранён частичный результат." if getattr(worker, "_quiet_task_interrupted", False) else "Задача завершена."
                 close_it = messagebox.askyesno(
                     APP_TITLE,
-                    "Задача завершена.\n\nЗакрыть временный браузер?\n\n"
+                    task_status + "\n\nЗакрыть временный браузер?\n\n"
                     "Да — закрыть браузер.\n"
                     "Нет — оставить открытым, чтобы запустить следующую задачу без новой авторизации.",
                 )
