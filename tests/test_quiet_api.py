@@ -263,5 +263,102 @@ class TestQuietExcel(unittest.TestCase):
             wb.close()
 
 
+
+class TestQuietAudit(unittest.TestCase):
+    def test_invalid_present_area_is_not_silently_exported(self):
+        for invalid in (False, 0, -1, "invalid"):
+            payload = card(rights=[right("1/1")])
+            payload["elements"][0]["area"] = invalid
+            with self.subTest(area=invalid), self.assertRaises(app.QuietApiError):
+                parse(payload)
+
+    def test_interrupted_unit_raises_stop_instead_of_returning_completed(self):
+        w = worker_shell()
+        w.excel = Mock()
+        w.wait_control = lambda: False
+        with self.assertRaises(app.StopRequested):
+            w.process_flat("8", QUERY)
+        w.excel.append_data.assert_not_called()
+
+    def test_resume_does_not_select_other_candidate_when_one_is_already_done(self):
+        w = worker_shell()
+        w.cfg["resume_enabled"] = True
+        w.processed_cadastrals = {C1}
+        w.excel = Mock()
+        w.quiet_request = Mock(return_value=[search_item(C1), search_item(C2)])
+        w.write_object_rows = Mock()
+        w.process_flat("8", QUERY)
+        self.assertEqual(w.quiet_request.call_count, 1)
+        w.write_object_rows.assert_not_called()
+        w.excel.append_disputed.assert_called_once()
+
+    def test_confirmed_type_share_protected_and_origin_copied(self):
+        from openpyxl.comments import Comment
+        wb = Workbook()
+        ws = wb.active
+        ws["E2"] = "1/1"
+        ws["E2"].comment = Comment(app.API_TYPE_SHARE_MARKER, "Test")
+        self.assertTrue(app.api_verified_share_cell(ws, 2, 5))
+        app.copy_api_share_origin(ws, 2, 3, 5)
+        self.assertTrue(app.api_verified_share_cell(ws, 3, 5))
+        self.assertTrue(app.should_skip_old_share_override(ws, 1, {"share": 5}, 2, "8", "1/2", expanded=True))
+
+    def test_old_registry_share_keeps_distinct_origin(self):
+        from openpyxl.comments import Comment
+        wb = Workbook()
+        ws = wb.active
+        ws["E2"] = "1/3"
+        ws["E2"].comment = Comment(app.API_UNKNOWN_SHARE_MARKER, "Test")
+        app.record_transferred_api_share(ws["E2"])
+        app.highlight_reconcile_rows(ws, [2], share_col=5, reason="Проверка")
+        self.assertTrue(ws["E2"].comment.text.startswith(app.API_OLD_SHARE_MARKER))
+        self.assertFalse(app.api_verified_share_cell(ws, 2, 5))
+
+    def test_equal_and_unequal_repeated_rights(self):
+        old = [SimpleNamespace(flat_no="8"), SimpleNamespace(flat_no="8")]
+        marker = app.API_SHARE_MARKER
+        self.assertTrue(app.quiet_group_needs_review([(marker,"1/4",False),(marker,"3/4",False)], old, "8"))
+        self.assertTrue(app.quiet_group_needs_review([(marker,"1/2",False),(marker,"1/2",False)], old[:1], "8"))
+        self.assertFalse(app.quiet_group_needs_review([(marker,"1/2",False),(marker,"1/2",False)], old, "8"))
+        self.assertFalse(app.quiet_group_needs_review([("","1/4",False),("","3/4",False)], old, "8"))
+
+    def test_unknown_share_not_mistaken_for_bad_arithmetic(self):
+        from openpyxl.comments import Comment
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["Номер помещения", "Доля"])
+        ws.append(["8", "1/3"])
+        ws.append(["8", "."])
+        ws["B2"].comment = Comment(app.API_SHARE_MARKER, "Test")
+        ws["B3"].comment = Comment(app.API_UNKNOWN_SHARE_MARKER, "Test")
+        rows = app.build_reconcile_validation_rows(ws, 1, {"flat":1,"share":2})
+        self.assertTrue(any(row[1] == "Предупреждение" and "Не все доли" in row[-1] for row in rows), rows)
+        self.assertFalse(any(row[1] == "Ошибка" for row in rows), rows)
+
+    def test_repeated_unequal_right_does_not_assign_names_by_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            w = worker_shell()
+            new_path = folder / "synthetic_api.xlsx"
+            w.excel = app.ExcelOutput(ROOT / "template_burmistr.xlsx", new_path, w.log, export_format="burmistr")
+            w.write_object_rows(parse(card(rights=[right("1/4"), right("3/4")])))
+            w.excel.save()
+            old_path = folder / "synthetic_old.xlsx"
+            old_wb = Workbook()
+            old_wb.active.append(["Номер помещения", "ФИО", "Сведения о праве", "Доля"])
+            old_wb.active.append(["8", "Примеров Тест Тестович", "Собственность № " + R1, "3/4"])
+            old_wb.active.append(["8", "Образцова Тест Тестовна", "Собственность № " + R1, "1/4"])
+            old_wb.save(old_path)
+            out = folder / "synthetic_matched.xlsx"
+            stats = app.reconcile_registries(new_path, old_path, out)
+            self.assertEqual(stats["matched_by_reg"], 0)
+            result = load_workbook(out)
+            data = result["Данные"]
+            self.assertEqual([data["E2"].value, data["E3"].value], ["1/4", "3/4"])
+            self.assertEqual([data["I2"].value, data["I3"].value], [".", "."])
+            self.assertTrue(data["E2"].comment.text.startswith(app.API_SHARE_MARKER))
+            result.close()
+
+
 if __name__ == "__main__":
     unittest.main()
