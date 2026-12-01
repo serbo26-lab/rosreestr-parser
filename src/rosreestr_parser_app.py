@@ -912,10 +912,14 @@ def remove_sheets_except(wb, keep_names: set[str], fallback_name: str = "Лис�
     # Оставляем только листы из keep_names, где реально есть данные после заголовка.
     existing_keep = [name for name in wb.sheetnames if name in keep_names and worksheet_has_data(wb[name])]
     if not existing_keep:
-        # Нельзя удалить все листы, поэтому оставляем fallback с пояснением.
-        ws = wb.create_sheet(fallback_name)
-        ws.cell(1, 1).value = "Нет данных"
-        existing_keep = [ws.title]
+        if fallback_name in keep_names and fallback_name in wb.sheetnames:
+            # Empty SNT results retain the real headers and can be resumed.
+            existing_keep = [fallback_name]
+        else:
+            # Нельзя удалить все листы, поэтому оставляем fallback с пояснением.
+            ws = wb.create_sheet(fallback_name)
+            ws.cell(1, 1).value = "Нет данных"
+            existing_keep = [ws.title]
     for name in list(wb.sheetnames):
         if name not in existing_keep:
             del wb[name]
@@ -944,7 +948,8 @@ def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[s
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     result_wb = workbook_copy(wb)
-    remove_sheets_except(result_wb, result_sheets, fallback_name="Данные")
+    fallback = "Земельные участки" if result_sheets == {"Земельные участки", "Здания"} else "Данные"
+    remove_sheets_except(result_wb, result_sheets, fallback_name=fallback)
     if atomic:
         atomic_save_workbook(result_wb, output_path)
     else:
@@ -2768,9 +2773,13 @@ def snt_workbook_matches_transport(path: Path, quiet: bool) -> bool:
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True)
     try:
-        if "Земельные участки" not in wb.sheetnames:
-            return False
-        return (wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) == quiet
+        has_result = bool({"Земельные участки", "Здания"}.intersection(wb.sheetnames))
+        # Older versions could emit a single empty fallback sheet, including
+        # when the first request was interrupted or not-found rows were disabled.
+        if not has_result and wb.sheetnames == ["Данные"]:
+            ws = wb["Данные"]
+            has_result = ws.max_row == 1 and ws.max_column == 1 and ws["A1"].value == "Нет данных"
+        return has_result and ((wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) == quiet)
     finally:
         wb.close()
 
@@ -2789,19 +2798,22 @@ def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, 
     auto = bool(cfg.get("auto_output_filename", True))
     if auto:
         path = build_auto_output_path(path, address_prefix, start, end)
+        if path.exists():
+            raise QuietApiError("СНТ: не удалось подобрать свободное имя результата.")
     elif path.exists():
         if not path.is_file():
             raise QuietApiError("СНТ: вместо Excel выбрана папка.")
-        if not quiet and snt_workbook_matches_transport(path, True):
-            raise QuietApiError("СНТ: выбран Excel тихого режима. Укажите другой файл.")
-        if cfg.get("snt_append_existing", True):
-            if snt_workbook_matches_transport(path, quiet):
-                return path, True
-            if not quiet:
-                raise QuietApiError("СНТ: выбранный Excel не является результатом визуального режима.")
+        compatible = snt_workbook_matches_transport(path, quiet)
+        if not quiet and not compatible:
+            raise QuietApiError("СНТ: выбран Excel другого режима или не итоговый файл СНТ. Укажите другой файл.")
+        if compatible and cfg.get("snt_append_existing", True):
+            return path, True
     if quiet:
         stem = path.stem if re.search(r"_quiet(?:_\d+)?$", path.stem, re.I) else path.stem + "_quiet"
-        return unique_path(path.with_name(stem + path.suffix)), False
+        selected = unique_path(path.with_name(stem + path.suffix))
+        if selected.exists():
+            raise QuietApiError("СНТ: не удалось подобрать свободное имя результата.")
+        return selected, False
     return path, False
 
 

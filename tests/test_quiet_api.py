@@ -938,6 +938,36 @@ class TestQuietSnt(unittest.TestCase):
         with self.assertRaises(app.QuietApiError):
             self.parse(self.payload(kind="002001003000"), self.candidate(kind="OKS"))
 
+    def test_empty_and_building_only_workbooks_keep_transport_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for quiet in (False, True):
+                out = root / ("synthetic_quiet.xlsx" if quiet else "synthetic.xlsx")
+                x = app.ExcelOutput(root / "absent.xlsx", out, Mock(), export_format="snt")
+                if quiet:
+                    x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+                x.save()
+                self.assertTrue(app.snt_workbook_matches_transport(out, quiet))
+                wb = load_workbook(out)
+                self.assertEqual(wb.sheetnames, ["Земельные участки"])
+                self.assertEqual(wb.active.cell(1, 3).value, "Кадастровый номер")
+                wb.close()
+                x.append_snt_building(self.parse(self.payload(kind="002001002000"), self.candidate(kind="OKS")), self.PLOT)
+                x.save()
+                self.assertTrue(app.snt_workbook_matches_transport(out, quiet))
+                self.assertFalse(app.snt_workbook_matches_transport(out, not quiet))
+            legacy = root / "legacy.xlsx"
+            wb = Workbook()
+            wb.active.title = "Данные"
+            wb.active["A1"] = "Нет данных"
+            wb.save(legacy)
+            self.assertTrue(app.snt_workbook_matches_transport(legacy, False))
+            unrelated = root / "other.xlsx"
+            wb.active["A1"] = "synthetic data"
+            wb.save(unrelated)
+            with self.assertRaises(app.QuietApiError):
+                app.select_snt_output_path(unrelated, {"parser_mode": "snt", "auto_output_filename": False, "snt_append_existing": False}, {}, "Synthetic", 1, 10)
+
 
 if __name__ == "__main__":
     unittest.main()
