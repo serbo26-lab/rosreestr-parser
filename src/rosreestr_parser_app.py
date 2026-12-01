@@ -2479,10 +2479,14 @@ def quiet_api_right(record: Any) -> RightInfo | None:
 
 
 def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
-                   search_address: str, *, strict_street: bool, strict_house: bool) -> ObjectInfo:
+                   search_address: str, *, strict_street: bool, strict_house: bool) -> ObjectInfo | None:
     if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
         raise QuietApiError("API карточки: неизвестная структура ответа.")
     elements = payload["elements"]
+    # A search-index entry for an inactive object may have no detail card.
+    # Only skip a structurally valid empty response for a known inactive KN.
+    if type(payload.get("count")) is int and payload["count"] == 0 and not elements and candidate.get("actual") is False:
+        return None
     if type(payload.get("count")) is not int or payload["count"] != 1 or len(elements) != 1:
         raise QuietApiError("API карточки: ожидается ровно один объект; требуется проверка.")
     obj = elements[0]
@@ -5544,9 +5548,11 @@ class ParserWorker(threading.Thread):
         """
         while not self.stop_event.is_set():
             self.idle = False
+            self._quiet_task_interrupted = False
             try:
                 self._run_inner()
             except Exception:
+                self._quiet_task_interrupted = quiet_api_enabled(self.cfg)
                 self.log("Критическая ошибка:\n" + traceback.format_exc())
             finally:
                 try:
@@ -5567,8 +5573,9 @@ class ParserWorker(threading.Thread):
                 break
 
             self.idle = True
+            task_status = "Задача прервана, очередь не завершена. " if self._quiet_task_interrupted else "Задача завершена. "
             self.log(
-                "Задача завершена. Браузер пока оставлен открытым. "
+                task_status + "Браузер пока оставлен открытым. "
                 "Можно изменить настройки и нажать «Старт» — следующая задача пойдёт в этом же браузере без новой авторизации. "
                 "Чтобы закрыть браузер, нажмите «Стоп» или выберите закрытие в появившемся вопросе."
             )
@@ -5871,6 +5878,9 @@ class ParserWorker(threading.Thread):
         elif not self.stop_event.is_set():
             self.log("Этап поиска помещений без номеров выключен.")
 
+        self._quiet_task_interrupted = quiet_api_enabled(self.cfg) and (quiet_interrupted or self.stop_event.is_set())
+        if quiet_api_enabled(self.cfg):
+            self.metrics["Статус очереди API"] = "Прервана" if self._quiet_task_interrupted else "Завершена"
         if self.excel:
             try:
                 self.excel.validate_result()
@@ -5878,7 +5888,7 @@ class ParserWorker(threading.Thread):
             except Exception as e:
                 self.log(f"Не удалось выполнить проверку/сводку: {e}")
             self.excel.save()
-            prefix = "Частичный результат тихого режима" if quiet_api_enabled(self.cfg) and (quiet_interrupted or self.stop_event.is_set()) else "Готово"
+            prefix = "Частичный результат тихого режима" if self._quiet_task_interrupted else "Готово"
             self.log(f"{prefix}: {self.excel.output_path}")
             self.log(f"Лог-файл: {self.excel.log_path}") if self.excel.log_path else None
 
@@ -7187,7 +7197,7 @@ class ParserWorker(threading.Thread):
             raise QuietApiError(f"API: HTTP {status}, не получен ожидаемый JSON. Не повторяем запрос автоматически.")
         return result["payload"]
 
-    def quiet_card_for_candidate(self, candidate: dict[str, Any], flat_no: str, search_address: str) -> ObjectInfo:
+    def quiet_card_for_candidate(self, candidate: dict[str, Any], flat_no: str, search_address: str) -> ObjectInfo | None:
         payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [candidate["cad"]]})
         return quiet_api_card(payload, candidate, flat_no, search_address,
                               strict_street=bool(self.cfg.get("strict_street_match", False)),
@@ -7269,7 +7279,7 @@ class ParserWorker(threading.Thread):
                         unique_candidates.append(candidate)
 
                     compare_multiple = len(unique_candidates) > 1
-                    api_cards: dict[str, ObjectInfo] = {}
+                    api_cards: dict[str, ObjectInfo | None] = {}
                     if getattr(self, "_quiet_numbered_active", False):
                         if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)):
                             already = [c["cad"] for c in unique_candidates if c["cad"] in getattr(self, "processed_cadastrals", set())]
@@ -7300,6 +7310,12 @@ class ParserWorker(threading.Thread):
                             continue
                         if getattr(self, "_quiet_numbered_active", False):
                             info = api_cards.get(cand_cad)
+                            if info is None and cand_cad in api_cards and candidate.get("actual") is False:
+                                got_redeemed = True
+                                self.metrics["Погашенных"] = self.metrics.get("Погашенных", 0) + 1
+                                self.metrics["Неактуальных КН без карточки API"] = self.metrics.get("Неактуальных КН без карточки API", 0) + 1
+                                self.log(f"  Пропуск неактуального КН {cand_cad}: API вернул пустую карточку (count=0).")
+                                continue
                         else:
                             info = self.open_candidate_and_parse(candidate, flat_no, search_address)
                         if not info:

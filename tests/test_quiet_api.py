@@ -360,5 +360,47 @@ class TestQuietAudit(unittest.TestCase):
             result.close()
 
 
+
+class TestQuietInactiveEmptyCard(unittest.TestCase):
+    def test_only_inactive_exact_empty_response_can_be_skipped(self):
+        empty = {"count": 0, "elements": []}
+        self.assertIsNone(parse(empty, actual=False))
+        with self.assertRaises(app.QuietApiError):
+            parse(empty, actual=True)
+        for malformed in ({"count": False, "elements": []}, {"count": 0, "elements": [{}]}, {"count": 1, "elements": []}):
+            with self.assertRaises(app.QuietApiError):
+                parse(malformed, actual=False)
+
+    def test_inactive_empty_card_does_not_stop_valid_candidate(self):
+        w = worker_shell()
+        w.excel = Mock()
+        w.write_object_rows = Mock()
+        old = search_item(C2, ADDR, False)
+        new = search_item(C1, "Российская Федерация, " + ADDR)
+        calls = []
+        def request(path, params):
+            if path == app.QUIET_SEARCH_PATH:
+                return [old, new]
+            cad = params["cadNumbers"][0]
+            calls.append(cad)
+            return {"count": 0, "elements": []} if cad == C2 else card(C1, [right("1/4"), right("3/4", R2)])
+        w.quiet_request = request
+        w.process_flat("8", QUERY)
+        self.assertEqual(calls, [C2, C1])
+        self.assertEqual(w.write_object_rows.call_args.args[0].cadastral_number, C1)
+        self.assertEqual(w.metrics["Неактуальных КН без карточки API"], 1)
+        w.excel.append_error.assert_not_called()
+
+    def test_only_inactive_empty_card_is_skipped_without_false_ownership(self):
+        w = worker_shell()
+        w.excel = Mock()
+        w.write_object_rows = Mock()
+        w.quiet_request = Mock(side_effect=[[search_item(C2, actual=False)], {"count": 0, "elements": []}])
+        w.process_flat("8", QUERY)
+        w.write_object_rows.assert_not_called()
+        self.assertEqual(w.metrics["Неактуальных КН без карточки API"], 1)
+        self.assertEqual(w.excel.append_error.call_args.args[2], "Пропущено")
+
+
 if __name__ == "__main__":
     unittest.main()
