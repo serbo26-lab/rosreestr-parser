@@ -232,3 +232,7 @@ docs/wiki.md
 README_FIRST.txt
 SOURCE_RUN.md
 latest.example.json
+
+# Private network diagnostics
+*.har
+/diagnostics/
