@@ -2367,6 +2367,8 @@ QUIET_MIN_INTERVAL_SECONDS = 2.0
 API_SHARE_MARKER = "Источник: Росреестр API (part)"
 API_TYPE_SHARE_MARKER = "Источник: вид права Росреестра API"
 API_UNKNOWN_SHARE_MARKER = "Источник: Росреестр API; доля не установлена"
+API_OLD_SHARE_MARKER = "Источник: старый реестр (API не подтвердило долю)"
+API_SHARE_ORIGINS = (API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER)
 QUIET_OBJECT_TYPES = {
     "002001001000": "Земельный участок",
     "002001002000": "Здание",
@@ -2509,8 +2511,8 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
         if right is not None:
             rights.append(right)
     area = obj.get("area")
-    if area is not None and not isinstance(area, (str, int, float)):
-        raise QuietApiError("API карточки: неизвестный формат площади.")
+    if area not in (None, "") and (type(area) not in (str, int, float) or burmistr_area_number(area) is None):
+        raise QuietApiError("API карточки: неизвестный формат или недопустимая площадь.")
     return ObjectInfo(
         flat_no=flat, area=str(area) if area not in (None, "") else ".",
         cadastral_number=obj["cadNumber"],
@@ -2539,11 +2541,43 @@ def quiet_share_warning(rows: list[RightInfo]) -> str:
     return ""
 
 
-def api_verified_share_cell(ws, row_idx: int, share_col: int | None) -> bool:
+def api_share_origin(ws, row_idx: int, share_col: int | None) -> str:
     if not share_col:
-        return False
+        return ""
     cell = ws.cell(row_idx, share_col)
-    return bool(cell.comment and cell.comment.text.startswith(API_SHARE_MARKER))
+    text = cell.comment.text if cell.comment else ""
+    return next((marker for marker in API_SHARE_ORIGINS if text.startswith(marker)), "")
+
+
+def api_verified_share_cell(ws, row_idx: int, share_col: int | None) -> bool:
+    return api_share_origin(ws, row_idx, share_col) in {API_SHARE_MARKER, API_TYPE_SHARE_MARKER}
+
+
+def record_transferred_api_share(cell) -> None:
+    """An old share filling an unknown API share must not become a verified API share."""
+    if cell.comment and cell.comment.text.startswith((API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER)):
+        from openpyxl.comments import Comment
+        cell.comment = Comment(API_OLD_SHARE_MARKER, "RosreestrParser")
+
+
+def copy_api_share_origin(ws, src_row: int, dst_row: int, share_col: int | None) -> None:
+    if api_share_origin(ws, src_row, share_col):
+        ws.cell(dst_row, share_col).comment = copy(ws.cell(src_row, share_col).comment)
+
+
+def quiet_group_needs_review(group: list[tuple[str, str, bool]], old_records: list[OldRegistryRecord], flat: str) -> bool:
+    """Never pair differing or missing API fractions with names by arbitrary row order."""
+    if len(group) <= 1 or not any(marker for marker, _share, _joint in group):
+        return False
+    local_records = [r for r in old_records if r.flat_no.upper() == flat.upper()]
+    if len(local_records) != len(group):
+        return True
+    if all(joint for _marker, _share, joint in group):
+        return False
+    if any(joint for _marker, _share, joint in group):
+        return True
+    fractions = [parse_fraction_share(share) for _marker, share, _joint in group]
+    return any(f is None for f in fractions) or len(set(fractions)) != 1
 
 
 def share_for_right(right: RightInfo, all_rights: list[RightInfo]) -> tuple[str, str]:
@@ -2941,7 +2975,7 @@ def highlight_reconcile_rows(ws, rows: list[int], *, share_col: int | None = Non
             if reason:
                 try:
                     previous = cell.comment.text if cell.comment else ""
-                    if previous.startswith((API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER)):
+                    if previous.startswith(API_SHARE_ORIGINS):
                         message = previous if reason in previous else previous + "\n" + reason
                     else:
                         message = reason
@@ -2978,6 +3012,21 @@ def append_share_sum_warnings(ws, header_row: int, cols: dict[str, int | None], 
     for flat, items in groups.items():
         if not items:
             continue
+        api_group = any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items)
+        if api_group:
+            joint_flags = [joint for _r, _f, _raw, joint in items]
+            if any(joint_flags) and not all(joint_flags):
+                reason = "Смешанная совместная и долевая собственность по API; требуется ручная проверка."
+            elif any(f is None for _r, f, _raw, _j in items):
+                reason = "Не все доли API подтверждены; требуется ручная проверка."
+            else:
+                reason = ""
+            if reason:
+                rows = [r for r, _f, _raw, _j in items]
+                ambiguous.append([", ".join(map(str, rows)), flat, "", "", reason, ""])
+                highlight_reconcile_rows(ws, rows, share_col=share_col, reason=reason)
+                warning_count += 1
+                continue
         if any(joint_yes for _r, _frac, _raw, joint_yes in items):
             # Совместная собственность: у каждого может быть 1/1, сумму не складываем.
             continue
@@ -3042,9 +3091,11 @@ def commit_old_share_transfers(
             if valid_refs
         }
         joint_col = cols.get("joint")
-        joint = bool(joint_col) and any(
-            normalize_text(ws.cell(r, joint_col).value) == "да" for r in rows
-        )
+        joint_flags = [bool(joint_col) and normalize_text(ws.cell(r, joint_col).value) == "да" for r in rows]
+        joint = any(joint_flags)
+        api_group = any(api_share_origin(ws, r, share_col) for r in rows)
+        protected_proposal = api_group and any(api_verified_share_cell(ws, cell.row, share_col) for cell, _s, _i in proposals)
+        mixed_api_group = api_group and joint and not all(joint_flags)
         proposed_fracs = [
             parse_fraction_share(projected.get(r, ws.cell(r, share_col).value))
             for r in rows
@@ -3075,9 +3126,10 @@ def commit_old_share_transfers(
                 and sum(real_fracs, Fraction(0, 1)) == Fraction(1, 1)
             )
 
-        if valid_refs and (joint or projected_total == Fraction(1, 1) or removable_placeholder):
+        if valid_refs and not protected_proposal and not mixed_api_group and (joint or projected_total == Fraction(1, 1) or removable_placeholder):
             for cell, share, log_idx in proposals:
                 cell.value = share
+                record_transferred_api_share(cell)
                 if 0 <= log_idx < len(match_log) and match_log[log_idx][3] == "доля предложена":
                     match_log[log_idx][3] = "доля перенесена"
             continue
@@ -3088,6 +3140,10 @@ def commit_old_share_transfers(
             detail = f"сумма долей после переноса = {projected_total} вместо 1/1"
         if not valid_refs:
             detail = "после разворачивания строк не удалось однозначно связать переносимые доли"
+        elif protected_proposal:
+            detail = "предложение изменяет защищённую долю Росреестра API"
+        elif mixed_api_group:
+            detail = "смешанная совместная и долевая собственность требует ручной проверки"
         reason = (
             f"Доли старого и нового реестров расходятся: {detail}. "
             "Старые доли не применены, сохранены доли Росреестра. Требуется ручная проверка."
@@ -3762,6 +3818,8 @@ def remove_redundant_placeholder_rows(ws, header_row: int, cols: dict[str, int |
         for flat, rows in groups.items():
             placeholder_rows: list[int] = []
             real_fracs: list[Any] = []
+            unknown_real_share = False
+            api_group = any(api_share_origin(ws, r, share_col) for r in rows)
             for r in rows:
                 reg = str(ws.cell(r, reg_col).value or "").strip()
                 share = str(ws.cell(r, share_col).value or "").strip()
@@ -3771,6 +3829,10 @@ def remove_redundant_placeholder_rows(ws, header_row: int, cols: dict[str, int |
                     placeholder_rows.append(r)
                 elif frac is not None:
                     real_fracs.append(frac)
+                else:
+                    unknown_real_share = True
+            if api_group and unknown_real_share:
+                continue  # the known fractions alone do not prove that no placeholder is needed
             if placeholder_rows and real_fracs:
                 total = sum(real_fracs, Fraction(0, 1))
                 if total == Fraction(1, 1):
@@ -3820,6 +3882,15 @@ def build_reconcile_validation_rows(ws, header_row: int, cols: dict[str, int | N
             groups.setdefault(flat.upper(), []).append((r, frac, raw_share, joint_yes))
 
         for flat, items in groups.items():
+            if any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items):
+                joint_flags = [j for _r, _f, _raw, j in items]
+                row_text = ", ".join(str(r) for r, _f, _raw, _j in items)
+                if any(joint_flags) and not all(joint_flags):
+                    add("Предупреждение", row_text, "Доля", "Смешанная совместная и долевая собственность по API; требуется проверка.")
+                    continue
+                if any(f is None for _r, f, _raw, _j in items):
+                    add("Предупреждение", row_text, "Доля", "Не все доли API подтверждены; требуется проверка.")
+                    continue
             if any(joint_yes for _r, _frac, _raw, joint_yes in items):
                 # Совместная собственность: 1/1 у каждого совместного собственника допустимо.
                 continue
@@ -3953,6 +4024,7 @@ def reconcile_registries(
 
     new_rows_by_flat: dict[str, int] = {}
     new_rows_by_flat_reg: dict[tuple[str, str], list[int]] = {}
+    quiet_right_groups: dict[tuple[str, str], list[tuple[str, str, bool]]] = {}
     for r in range(header_row + 1, ws.max_row + 1):
         f = clean_unit_number(ws.cell(r, cols["flat"]).value if cols.get("flat") else "")
         if f:
@@ -3961,7 +4033,14 @@ def reconcile_registries(
             reg_val = str(ws.cell(r, cols["reg"]).value if cols.get("reg") else "").strip()
             reg_key_val = normalize_reg_key(reg_val)
             if reg_key_val:
-                new_rows_by_flat_reg.setdefault((f_key, reg_key_val), []).append(r)
+                key = (f_key, reg_key_val)
+                new_rows_by_flat_reg.setdefault(key, []).append(r)
+                share_col, joint_col = cols.get("share"), cols.get("joint")
+                quiet_right_groups.setdefault(key, []).append((
+                    api_share_origin(ws, r, share_col),
+                    str(ws.cell(r, share_col).value or "") if share_col else "",
+                    bool(joint_col) and normalize_text(ws.cell(r, joint_col).value) == "да",
+                ))
 
     recognized_rows = []
     for rec in old_records:
@@ -4043,6 +4122,13 @@ def reconcile_registries(
         should_expand = False
         if reg_key:
             records = reg_index.get(reg_key, [])
+            if records and quiet_group_needs_review(quiet_right_groups.get((flat.upper(), reg_key), []), records, flat):
+                reason = "Один номер права в нескольких строках API с разными/неизвестными долями или числом записей; ФИО по порядку не перенесено."
+                stats["ambiguous"] += 1
+                ambiguous.append([row_idx, flat, reg_raw, "", reason, "; ".join(r.fio_original for r in records)])
+                highlight_reconcile_rows(ws, [row_idx], share_col=cols.get("share"), reason=reason)
+                match_log.append([row_idx, flat, reg_raw, "не перенесено", "неоднозначное соответствие строк API", "", "", reason])
+                continue
             if len(records) == 1:
                 chosen = records
                 match_type = "номер регистрации"
@@ -4177,6 +4263,7 @@ def reconcile_registries(
                 copy_row_style(ws, row_idx, row_idx + 1)
                 for c, v in enumerate(base_values, start=1):
                     ws.cell(row_idx + 1, c).value = v
+                copy_api_share_origin(ws, row_idx, row_idx + 1, cols.get("share"))
             target_rows = [row_idx + i for i in range(len(chosen))]
             stats["expanded_rows"] += max(0, len(chosen) - 1)
         else:
@@ -5175,6 +5262,8 @@ class ExcelOutput:
             frac = parse_fraction_share(share)
             if share and share != "." and frac is None:
                 self.append_validation("Ошибка", "Данные", row_idx, "Доля", f"Некорректный формат доли: {share}")
+            if api_share_origin(self.ws, row_idx, get_col_by_header(self.ws, 1, ["доля"])) and frac is None:
+                self.append_validation("Предупреждение", "Данные", row_idx, "Доля", "Доля не подтверждена API; требуется проверка.")
             if flat and flat != ".":
                 flat_groups.setdefault(flat.upper(), []).append((row_idx, frac, share))
                 if joint == "да":
@@ -5197,6 +5286,13 @@ class ExcelOutput:
                     continue  # joint owners each have 1/1
                 if not items or any(frac is None for _r, frac, raw in items if raw and raw != "."):
                     continue
+                share_col = get_col_by_header(self.ws, 1, ["доля"])
+                if any(api_share_origin(self.ws, r, share_col) for r, _f, _raw in items):
+                    if joint_flat_rows.get(flat, 0):
+                        self.append_validation("Предупреждение", "Данные", ", ".join(str(r) for r, _f, _raw in items), "Доля", "Смешанная совместная и долевая собственность по API; требуется проверка.")
+                        continue
+                    if any(frac is None for _r, frac, _raw in items):
+                        continue  # incomplete information is not an arithmetic error
                 fractions = [frac for _r, frac, _raw in items if frac is not None]
                 if not fractions:
                     continue
@@ -5692,6 +5788,7 @@ class ParserWorker(threading.Thread):
         extra_numbers = str(self.cfg.get("extra_unit_numbers") or "")
         unit_queue = build_full_unit_queue(start_flat, end_flat, extra_numbers, manual_numbers, manual_file_path, include_range=search_numbered)
 
+        quiet_interrupted = False
         if unit_queue:
             if search_numbered:
                 self.log(f"Этап 1: поиск квартир/помещений. Очередь: {len(unit_queue)} номеров.")
@@ -5729,23 +5826,28 @@ class ParserWorker(threading.Thread):
                         finally:
                             self._quiet_numbered_active = False
                     except QuietApiError as e:
+                        quiet_interrupted = True
                         self.log(f"Тихий режим остановлен: {e} Текущий номер не отмечен обработанным. Проверьте браузер и ограничения сервиса перед новым запуском.")
                         self.metrics["Остановок тихого режима"] = self.metrics.get("Остановок тихого режима", 0) + 1
+                        if self.excel:
+                            self.excel.append_error(str(flat), primary_address, "Тихий режим остановлен", str(e))
                         break
                     except StopRequested:
+                        quiet_interrupted = quiet_api_enabled(self.cfg)
                         break
                     except Exception:
                         self.log(f"Ошибка по помещению {flat}:\n{traceback.format_exc()}")
                         if self.excel:
                             self.excel.append_error(str(flat), primary_address, "Ошибка", "Исключение при обработке. Подробности в логе.")
                         if quiet_api_enabled(self.cfg):
+                            quiet_interrupted = True
                             self.log("Тихий режим остановлен, номер не отмечен обработанным.")
                             break
                     if quiet_api_enabled(self.cfg):
                         if self.excel:
                             self.excel.save()
-                        if not self.stop_event.is_set():
-                            self.mark_unit_done(str(flat))
+                        # process_flat returned normally, so the unit is complete even if Stop arrived just after it.
+                        self.mark_unit_done(str(flat))
                     else:
                         if not self.stop_event.is_set():
                             self.mark_unit_done(str(flat))
@@ -5776,7 +5878,8 @@ class ParserWorker(threading.Thread):
             except Exception as e:
                 self.log(f"Не удалось выполнить проверку/сводку: {e}")
             self.excel.save()
-            self.log(f"Готово: {self.excel.output_path}")
+            prefix = "Частичный результат тихого режима" if quiet_api_enabled(self.cfg) and (quiet_interrupted or self.stop_event.is_set()) else "Готово"
+            self.log(f"{prefix}: {self.excel.output_path}")
             self.log(f"Лог-файл: {self.excel.log_path}") if self.excel.log_path else None
 
     def write_run_summary(self, address_prefix: str, start_flat: int, end_flat: int) -> None:
@@ -7050,7 +7153,7 @@ class ParserWorker(threading.Thread):
                         const url = new URL(path, origin);
                         const options = {method: search ? "GET" : "POST", credentials: "same-origin",
                             redirect: "error", cache: "no-store", signal: controller.signal,
-                            headers: {"Accept": "application/json"}};
+                            headers: {"Accept": "application/json, text/plain, */*"}};
                         if (search) {
                             for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
                         } else {
@@ -7109,6 +7212,8 @@ class ParserWorker(threading.Thread):
 
         while attempt <= retry_count:
             if not self.wait_control():
+                if getattr(self, "_quiet_numbered_active", False):
+                    raise StopRequested("Остановка во время обработки номера API")
                 return
             got_any_exact_candidate = False
             got_actual = False
@@ -7118,6 +7223,8 @@ class ParserWorker(threading.Thread):
             try:
                 for variant_idx, search_address in enumerate(variants, start=1):
                     if not self.wait_control():
+                        if getattr(self, "_quiet_numbered_active", False):
+                            raise StopRequested("Остановка во время обработки номера API")
                         return
                     if variant_idx > 1:
                         self.log(f"  Пробую вариант адреса {variant_idx}/{len(variants)}: {search_address}")
@@ -7164,6 +7271,18 @@ class ParserWorker(threading.Thread):
                     compare_multiple = len(unique_candidates) > 1
                     api_cards: dict[str, ObjectInfo] = {}
                     if getattr(self, "_quiet_numbered_active", False):
+                        if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)):
+                            already = [c["cad"] for c in unique_candidates if c["cad"] in getattr(self, "processed_cadastrals", set())]
+                            if already:
+                                if not compare_multiple:
+                                    self.log(f"  Пропуск КН {already[0]}: уже был обработан ранее.")
+                                    return
+                                reason = "Среди нескольких кандидатов есть уже обработанный КН; нельзя выбирать оставшийся без проверки."
+                                all_cads = ", ".join(c["cad"] for c in unique_candidates)
+                                self.excel.append_disputed(search_address, flat_no, all_cads, "", "Требуется ручная проверка", reason)
+                                self.excel.append_error(flat_no, search_address, "Спорно", reason)
+                                self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                                return
                         for candidate in unique_candidates:
                             cad = candidate["cad"]
                             if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)) and cad in getattr(self, "processed_cadastrals", set()):
@@ -7172,6 +7291,8 @@ class ParserWorker(threading.Thread):
                     verified_rooms: list[ObjectInfo] = []
                     for candidate in unique_candidates:
                         if not self.wait_control():
+                            if getattr(self, "_quiet_numbered_active", False):
+                                raise StopRequested("Остановка во время обработки номера API")
                             return
                         cand_cad = candidate.get("cad") or ""
                         if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)) and cand_cad and cand_cad in getattr(self, "processed_cadastrals", set()):
@@ -8828,7 +8949,7 @@ class App(tk.Tk):
         self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Поиск помещений без номеров: голый адрес дома после диапазона", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
         self.quiet_api_var = tk.BooleanVar(value=self.cfg.get("quiet_api_mode") is True)
-        ttk.Checkbutton(advanced_grid, text="Тихий режим API (экспериментальный, ОСС/Burmistr и только КН)", variable=self.quiet_api_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Checkbutton(advanced_grid, text="Тихий режим API (экспериментальный, ОСС/Burmistr и только КН)", variable=self.quiet_api_var, command=self.update_progress_label).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
         ttk.Checkbutton(advanced_grid, text="Автоимя итогового файла по адресу дома", variable=self.auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
@@ -10804,7 +10925,8 @@ class App(tk.Tk):
                     var.set(str(self.cfg.get(key, "")))
             self.search_numbered_var.set(bool(self.cfg.get("search_numbered_units", True)))
             self.try_variants_var.set(bool(self.cfg.get("try_address_variants", False)))
-            self.quiet_api_var.set(self.cfg.get("quiet_api_mode") is True)
+            self.quiet_api_var.set(cfg.get("quiet_api_mode") is True)
+            self.cfg["quiet_api_mode"] = self.quiet_api_var.get()
             self.strict_street_var.set(bool(self.cfg.get("strict_street_match", False)))
             self.strict_house_var.set(bool(self.cfg.get("strict_house_match", True)))
             self.include_unnumbered_var.set(bool(self.cfg.get("include_unnumbered_house_objects", False)))
