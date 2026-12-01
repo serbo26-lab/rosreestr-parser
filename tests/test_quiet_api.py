@@ -550,5 +550,60 @@ class TestQuietPacingAndStats(unittest.TestCase):
         self.assertEqual(result["Среднее время на завершённый номер (с ожиданиями), сек"], 700)
 
 
+
+class TestQuietRequestRecoveryIntegration(unittest.TestCase):
+    def make_worker(self):
+        w = worker_shell()
+        w.excel = SimpleNamespace(append_search_result=Mock(), append_rejected=Mock(),
+                                  append_disputed=Mock(), append_error=Mock())
+        w.write_object_rows = Mock()
+        return w
+
+    def test_limit_on_second_card_does_not_repeat_search_or_first_card(self):
+        w = self.make_worker()
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[
+            {"status": 200, "payload": [search_item(C1), search_item(C2)]},
+            {"status": 200, "payload": card(C1, [right("1/4"), right("3/4", R2)])},
+            {"status": 503, "limited": True},
+            {"status": 200, "payload": card(C2, [])},
+        ]))
+        w.process_flat("8", QUERY)
+        calls = [call.args[1] for call in w.page.evaluate.call_args_list]
+        self.assertEqual([call["path"] for call in calls],
+                         [app.QUIET_SEARCH_PATH, app.QUIET_CARD_PATH, app.QUIET_CARD_PATH, app.QUIET_CARD_PATH])
+        self.assertEqual([call["params"]["cadNumbers"] for call in calls[1:]], [[C1], [C2], [C2]])
+        w.write_object_rows.assert_called_once()
+        self.assertEqual(w.write_object_rows.call_args.args[0].cadastral_number, C1)
+        w.excel.append_error.assert_not_called()
+        self.assertEqual(w.quiet_stats().automatic_retries, 1)
+        self.assertEqual(w.metrics["Лимитов Росреестра"], 1)
+
+    def test_stop_after_first_card_leaves_current_unit_unwritten(self):
+        w = self.make_worker()
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[
+            {"status": 200, "payload": [search_item(C1), search_item(C2)]},
+            {"status": 200, "payload": card(C1, [right("1/4"), right("3/4", R2)])},
+            {"status": 503, "limited": True},
+        ]))
+        w.controlled_sleep.side_effect = lambda seconds, **kwargs: not bool(kwargs.get("reason"))
+        with self.assertRaises(app.StopRequested):
+            w.process_flat("8", QUERY)
+        self.assertEqual(w.page.evaluate.call_count, 3)
+        w.write_object_rows.assert_not_called()
+
+    def test_captcha_waits_for_manual_confirmation_before_network(self):
+        w = self.make_worker()
+        w.detect_captcha = lambda: True
+        def confirm(*args):
+            w.page.evaluate.assert_not_called()
+            w.detect_captcha = lambda: False
+            return True
+        w.wait_manual_continue = Mock(side_effect=confirm)
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 200, "payload": []}))
+        self.assertEqual(w.quiet_request(app.QUIET_SEARCH_PATH, {}), [])
+        w.wait_manual_continue.assert_called_once()
+        w.page.evaluate.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

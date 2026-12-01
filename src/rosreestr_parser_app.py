@@ -5579,14 +5579,15 @@ class ParserWorker(threading.Thread):
         delay = random.uniform(lo, hi)
         self.controlled_sleep(delay)
 
-    def controlled_sleep(self, seconds: float, *, log_every: int = 30, reason: str = "") -> bool:
+    def controlled_sleep(self, seconds: float, *, log_every: int = 30, reason: str = "", monotonic_clock: bool = False) -> bool:
         """Сон, который уважает Пауза/Стоп. Возвращает False при Stop."""
-        end = time.time() + max(0.0, float(seconds))
-        next_log = time.time() + log_every
-        while time.time() < end:
+        clock = time.monotonic if monotonic_clock else time.time
+        end = clock() + max(0.0, float(seconds))
+        next_log = clock() + log_every
+        while clock() < end:
             if not self.wait_control():
                 return False
-            now = time.time()
+            now = clock()
             if reason and now >= next_log:
                 left = int(max(0, end - now))
                 self.log(f"  {reason}: осталось примерно {left} сек.")
@@ -5924,6 +5925,8 @@ class ParserWorker(threading.Thread):
         if quiet_mode:
             self.quiet_stats().queue_started = time.monotonic()
             self.metrics["Номеров в очереди API"] = len(unit_queue)
+            self.metrics["Временных ошибок API"] = 0
+            self.metrics["Остановок тихого режима"] = 0
             self.metrics["Обработано номеров API за запуск"] = 0
             self.metrics["Пропущено по прогрессу API"] = 0
             self.metrics["Осталось номеров API"] = len(unit_queue)
@@ -7297,7 +7300,7 @@ class ParserWorker(threading.Thread):
     def quiet_wait(self, seconds: float, category: str, *, reason: str = "") -> bool:
         start = time.monotonic()
         try:
-            return self.controlled_sleep(seconds, log_every=30, reason=reason)
+            return self.controlled_sleep(seconds, log_every=30, reason=reason, monotonic_clock=True)
         finally:
             self.quiet_stats().waits[category] += max(0.0, time.monotonic() - start)
 
