@@ -5142,6 +5142,7 @@ class ExcelOutput:
 
         validation_seen_reg_keys: set[tuple[str, str]] = set()
         flat_groups: dict[str, list[tuple[int, Any, str]]] = {}
+        joint_flat_rows: dict[str, int] = {}
         reg_to_people: dict[str, set[str]] = {}
 
         for row_idx in range(2, self.ws.max_row + 1):
@@ -5176,6 +5177,8 @@ class ExcelOutput:
                 self.append_validation("Ошибка", "Данные", row_idx, "Доля", f"Некорректный формат доли: {share}")
             if flat and flat != ".":
                 flat_groups.setdefault(flat.upper(), []).append((row_idx, frac, share))
+                if joint == "да":
+                    joint_flat_rows[flat.upper()] = joint_flat_rows.get(flat.upper(), 0) + 1
 
             if cad and cad != "." and reg:
                 # Одинаковый КН + номер регистрации может законно повторяться для нескольких собственников/долей.
@@ -5190,6 +5193,8 @@ class ExcelOutput:
         try:
             from fractions import Fraction
             for flat, items in flat_groups.items():
+                if items and joint_flat_rows.get(flat, 0) == len(items):
+                    continue  # joint owners each have 1/1
                 if not items or any(frac is None for _r, frac, raw in items if raw and raw != "."):
                     continue
                 fractions = [frac for _r, frac, _raw in items if frac is not None]
@@ -5251,6 +5256,15 @@ class ExcelOutput:
             # Номера регистрации, кадастровые номера и даты прав держим как текст.
             if header in {"Кадастровый номер", "Номер регистрации (обяз.)", "Дата регистрации", "ИНН (обяз. для юр лиц)", "ОГРН (ОГРНИП)", "Снилс"}:
                 cell.number_format = "@"
+        if values.get("_api_share_source"):
+            from openpyxl.comments import Comment
+            share_col = get_col_by_header(self.ws, 1, ["доля"])
+            if share_col:
+                source = values["_api_share_source"]
+                marker = API_SHARE_MARKER if source in {"api", "api-conflict"} else API_TYPE_SHARE_MARKER if source in {"type", "joint-conflict"} else API_UNKNOWN_SHARE_MARKER
+                self.ws.cell(row_idx, share_col).comment = Comment(marker, "RosreestrParser")
+                if values.get("_api_share_warning"):
+                    highlight_reconcile_rows(self.ws, [row_idx], share_col=share_col, reason=str(values["_api_share_warning"]))
 
     def append_error(self, flat_no: str, search_address: str, status: str, reason: str, cadastral: str = "", rr_address: str = "") -> None:
         row_idx = self.err_ws.max_row + 1
@@ -7764,14 +7778,14 @@ class ParserWorker(threading.Thread):
         if not info.rights:
             # Объект есть, прав нет: создаём строку с долей 1/1.
             # По ТЗ: номер регистрации = '.', дата регистрации пустая, признак совместной пустой, ФИО точками.
-            rows = [RightInfo(right_type=".", reg_number=".", reg_date="")]
+            rows = [RightInfo(right_type=".", reg_number=".", reg_date="", api_share="." if info.from_quiet_api else None, share_source="unknown" if info.from_quiet_api else "")]
         else:
             rows = list(info.rights)
             # Важный случай старой приватизации:
             # в Росреестре "общая долевая собственность", но найден только один номер права.
             # Это не считаем 1/1: создаём дополнительную строку с точкой под незарегистрированную долю/договор.
-            if len(rows) == 1 and "общ" in normalize_text(rows[0].right_type) and "долев" in normalize_text(rows[0].right_type):
-                rows.append(RightInfo(right_type="Общая долевая собственность (договор/незарегистрированная доля)", reg_number=".", reg_date=""))
+            if len(rows) == 1 and "общ" in normalize_text(rows[0].right_type) and "долев" in normalize_text(rows[0].right_type) and (not info.from_quiet_api or parse_fraction_share(rows[0].api_share) != 1):
+                rows.append(RightInfo(right_type="Общая долевая собственность (договор/незарегистрированная доля)", reg_number=".", reg_date="", api_share="." if info.from_quiet_api else None, share_source="unknown" if info.from_quiet_api else ""))
                 lone_dolevaya_placeholder = True
                 try:
                     self.excel.append_disputed(
@@ -7786,8 +7800,13 @@ class ParserWorker(threading.Thread):
                 except Exception:
                     pass
 
+        api_warning = quiet_share_warning(rows) if info.from_quiet_api else ""
+        if api_warning:
+            self.excel.append_disputed("", info.flat_no, info.cadastral_number, info.address, "Требуется ручная проверка", api_warning, info.cadastral_number)
         for right in rows:
-            if right.reg_number == "." and not right.reg_date and "долев" not in normalize_text(right.right_type):
+            if right.api_share is not None:
+                joint, share = share_for_right(right, rows)
+            elif right.reg_number == "." and not right.reg_date and "долев" not in normalize_text(right.right_type):
                 joint, share = "", "1/1"
             else:
                 joint, share = share_for_right(right, rows)
@@ -7798,7 +7817,7 @@ class ParserWorker(threading.Thread):
                 "Кадастровый номер": info.cadastral_number or ".",
                 "Признак совместной собс. (\"да\" для сов. собс.)": joint,
                 "Доля (1/1, 1/2, 1/3 и т.д.) (обяз., сумма в помещении должна быть 1/1)": share,
-                "Муницип. собс. (\"да\" для муниц. собс.)": municipal_value(info.ownership_form),
+                "Муницип. собс. (\"да\" для муниц. собс.)": municipal_value(right.api_ownership_form if right.api_ownership_form is not None else info.ownership_form),
                 "Номер регистрации (обяз.)": right.reg_number or ".",
                 "Дата регистрации": right.reg_date if right.reg_date else "",
                 "Фамилия / Наименование организации (обяз.)": ".",
@@ -7808,6 +7827,9 @@ class ParserWorker(threading.Thread):
                 "Тип помещения": info.object_type or info.purpose or "Помещение",
                 "Вид права": right.right_type or "Собственность",
             }
+            if info.from_quiet_api:
+                data["_api_share_source"] = right.share_source or "unknown"
+                data["_api_share_warning"] = api_warning
             self.excel.append_data(data)
         if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", info.cadastral_number or ""):
             try:
