@@ -30,6 +30,7 @@ import urllib.request
 import shutil
 import subprocess
 import zipfile
+import tempfile
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -230,6 +231,18 @@ DEFAULT_CONFIG = {
     "try_address_variants": False,
     "quiet_api_mode": False,
     "snt_quiet_api_mode": False,
+    "snt_pause_preset": "Обычно",
+    "snt_pause_min_seconds": 3,
+    "snt_pause_max_seconds": 7,
+    "snt_retry_count": 3,
+    "snt_retry_delay_seconds": 10,
+    "snt_rate_limit_pause_seconds": 10,
+    "snt_rate_limit_retry_count": 12,
+    "snt_search_numbered_units": True,
+    "snt_auto_output_filename": True,
+    "snt_resume_enabled": True,
+    "snt_skip_done_units": True,
+    "snt_skip_done_cadastrals": True,
     "snt_quiet_api_interval_seconds": 3,
     "snt_quiet_limit_initial_seconds": 600,
     "snt_quiet_limit_repeat_seconds": 120,
@@ -413,6 +426,18 @@ def migrate_legacy_address_variants(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
+SNT_SHARED_SETTINGS = ("pause_preset", "pause_min_seconds", "pause_max_seconds", "retry_count", "retry_delay_seconds",
+                       "rate_limit_pause_seconds", "rate_limit_retry_count", "search_numbered_units",
+                       "auto_output_filename", "resume_enabled", "skip_done_units", "skip_done_cadastrals")
+
+
+def migrate_snt_shared_settings(loaded: dict[str, Any]) -> dict[str, Any]:
+    cfg = dict(loaded)
+    for key in SNT_SHARED_SETTINGS:
+        cfg.setdefault("snt_" + key, cfg.get(key, DEFAULT_CONFIG[key]))
+    return cfg
+
+
 def load_config(config_path: Path) -> dict[str, Any]:
     cfg = DEFAULT_CONFIG.copy()
     if config_path.exists():
@@ -420,7 +445,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
             with config_path.open("r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                cfg.update(loaded)
+                cfg.update(migrate_snt_shared_settings(loaded))
         except Exception:
             pass
     return migrate_legacy_address_variants(cfg)
@@ -434,13 +459,19 @@ def save_config(config_path: Path, cfg: dict[str, Any]) -> None:
 
 def persist_oss_transport(config_path: Path, quiet: bool, *, snt: bool = False) -> None:
     """Save only the transport preference; do not commit other unsaved UI fields."""
+    persist_transport_preferences(config_path, {"snt_quiet_api_mode" if snt else "quiet_api_mode": bool(quiet)})
+
+
+def persist_transport_preferences(config_path: Path, choices: dict[str, bool]) -> None:
     cfg = {}
     if config_path.exists():
         with config_path.open("r", encoding="utf-8") as f:
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             raise ValueError("config.json не является JSON-объектом")
-    cfg["snt_quiet_api_mode" if snt else "quiet_api_mode"] = bool(quiet)
+    for key in ("quiet_api_mode", "snt_quiet_api_mode"):
+        if key in choices:
+            cfg[key] = choices[key] is True
     # Atomic replacement preserves the previous settings if the write fails.
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = config_path.with_name(config_path.name + ".transport.tmp")
@@ -890,7 +921,18 @@ def remove_sheets_except(wb, keep_names: set[str], fallback_name: str = "Лис�
             del wb[name]
 
 
-def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[str] | None = None, log_path: Path | None = None, log_kind: str = "") -> Path:
+def atomic_save_workbook(wb, path: Path) -> None:
+    fd, filename = tempfile.mkstemp(prefix=".rosreestr-", suffix=".xlsx", dir=path.parent)
+    os.close(fd)
+    tmp = Path(filename)
+    try:
+        wb.save(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[str] | None = None, log_path: Path | None = None, log_kind: str = "", atomic: bool = False) -> Path:
     """
     Сохраняет два файла:
     - основной файл только с результатами;
@@ -903,13 +945,19 @@ def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[s
 
     result_wb = workbook_copy(wb)
     remove_sheets_except(result_wb, result_sheets, fallback_name="Данные")
-    result_wb.save(output_path)
+    if atomic:
+        atomic_save_workbook(result_wb, output_path)
+    else:
+        result_wb.save(output_path)
 
     log_wb = workbook_copy(wb)
     log_sheets = {name for name in (set(log_wb.sheetnames) - result_sheets) if worksheet_has_data(log_wb[name])}
     if log_sheets:
         remove_sheets_except(log_wb, log_sheets, fallback_name="Лог")
-        log_wb.save(log_path)
+        if atomic:
+            atomic_save_workbook(log_wb, log_path)
+        else:
+            log_wb.save(log_path)
     else:
         log_path = None
     return log_path
@@ -1249,6 +1297,27 @@ def is_land_object(object_type: str) -> bool:
 
 def card_field(text: str, label: str, extra: str | None = None) -> str:
     return find_line_value(split_lines(text), label, extra_label_part=extra)
+
+
+def snt_permitted_use_from_text(text: str) -> str:
+    """Read VRI without accidentally returning the next field heading."""
+    lines = split_lines(text)
+    label = "вид разрешенного использования"
+    for i, line in enumerate(lines):
+        normalized = normalize_text(line)
+        end = i
+        if normalized == "вид разрешенного" and i + 1 < len(lines) and normalize_text(lines[i + 1]).startswith("использования"):
+            end = i + 1
+            tail = re.sub(r"^использования\s*[:—-]?\s*", "", lines[end], flags=re.I).strip()
+        elif normalized == label or normalized.startswith(label + ":"):
+            tail = line[len(label):].strip(" :—-")
+        else:
+            continue
+        value = tail or (lines[end + 1] if end + 1 < len(lines) else "")
+        if normalize_text(value).startswith(("кадастровая стоимость", "дата определения", "дата внесения", "категория земель", "вид, номер", "сведения о", "характеристики объекта", "общая информация")):
+            return ""
+        return value
+    return ""
 
 
 def clean_unit_number(value: Any) -> str:
@@ -2706,6 +2775,36 @@ def snt_workbook_matches_transport(path: Path, quiet: bool) -> bool:
         wb.close()
 
 
+def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, Any],
+                           address_prefix: str, start: int, end: int) -> tuple[Path, bool]:
+    """Resolve resume/append/recheck without mixing transports or overwriting a quiet result."""
+    quiet = quiet_api_enabled(cfg)
+    recheck = bool(cfg.get("snt_recheck_not_found"))
+    previous = Path(str(progress["output_path"])) if cfg.get("resume_enabled", True) and progress.get("output_path") else None
+    if recheck or (previous is not None and previous.is_file()):
+        selected = path if recheck else previous
+        if not selected.is_file() or not snt_workbook_matches_transport(selected, quiet):
+            raise QuietApiError("СНТ: прежний Excel не соответствует выбранному способу парсинга.")
+        return selected, True
+    auto = bool(cfg.get("auto_output_filename", True))
+    if auto:
+        path = build_auto_output_path(path, address_prefix, start, end)
+    elif path.exists():
+        if not path.is_file():
+            raise QuietApiError("СНТ: вместо Excel выбрана папка.")
+        if not quiet and snt_workbook_matches_transport(path, True):
+            raise QuietApiError("СНТ: выбран Excel тихого режима. Укажите другой файл.")
+        if cfg.get("snt_append_existing", True):
+            if snt_workbook_matches_transport(path, quiet):
+                return path, True
+            if not quiet:
+                raise QuietApiError("СНТ: выбранный Excel не является результатом визуального режима.")
+    if quiet:
+        stem = path.stem if re.search(r"_quiet(?:_\d+)?$", path.stem, re.I) else path.stem + "_quiet"
+        return unique_path(path.with_name(stem + path.suffix)), False
+    return path, False
+
+
 def snt_progress_path(base: Path, cfg: dict[str, Any], start: int, end: int) -> Path:
     city = str(cfg.get("snt_city") or "").strip()
     name = str(cfg.get("snt_name") or "").strip()
@@ -2744,7 +2843,9 @@ def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: 
         raise QuietApiError("API СНТ: статус карточки не подтверждён.")
     code = str(obj.get("objType") or "")
     object_type = QUIET_OBJECT_TYPES.get(code)
-    if not object_type or (candidate.get("api_type") == "PARCEL") != (code == "002001001000"):
+    expected_kind = candidate.get("api_type")
+    if not object_type or not ((expected_kind == "PARCEL" and code == "002001001000") or
+                               (expected_kind == "OKS" and code in {"002001002000", "002001004000", "002001005000"})):
         raise QuietApiError("API СНТ: вид объекта не совпадает с поисковой выдачей.")
     address_data = obj.get("address")
     address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
@@ -5413,7 +5514,7 @@ class ExcelOutput:
         raw = info.raw_text or ""
         fields = info.snt_api_fields
         category = fields["category"] if fields is not None else card_field(raw, "Категория земель") or ""
-        vri = fields["vri"] if fields is not None else card_field(raw, "Вид разрешенного", "использования") or ""
+        vri = fields["vri"] if fields is not None else snt_permitted_use_from_text(raw)
         cost_date = fields["cost_date"] if fields is not None else card_field(raw, "Дата определения") or ""
         cost_input_date = fields["cost_input_date"] if fields is not None else card_field(raw, "Дата внесения") or ""
         rights = info.rights or [RightInfo(".", ".", "")]
@@ -5653,7 +5754,8 @@ class ExcelOutput:
             result_sheets = {"Полные сведения"}
         else:
             result_sheets = RESULT_SHEETS
-        self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result")
+        self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result",
+                                                     atomic=self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER)
 
 
 # ----------------------------- Playwright worker -----------------------------
@@ -5781,10 +5883,22 @@ class ParserWorker(threading.Thread):
             state["done_cadastrals"] = sorted(getattr(self, "processed_cadastrals", set()))
             if self.excel:
                 state["output_path"] = str(self.excel.output_path)
-            with path.open("w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
+            if self.is_snt_mode() and quiet_api_enabled(self.cfg):
+                fd, filename = tempfile.mkstemp(prefix=".progress-", suffix=".tmp", dir=path.parent)
+                os.close(fd)
+                tmp = Path(filename)
+                try:
+                    save_config(tmp, state)
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            else:
+                with path.open("w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
         except Exception as e:
             self.log(f"Не удалось сохранить прогресс: {e}")
+            if self.is_snt_mode() and quiet_api_enabled(self.cfg):
+                raise QuietApiError("СНТ: не удалось сохранить файл прогресса.") from None
 
     def mark_unit_done(self, unit_no: str, status: str = "done") -> None:
         if not bool(self.cfg.get("resume_enabled", True)):
@@ -5917,33 +6031,23 @@ class ParserWorker(threading.Thread):
             self.progress_state = {}
         append_existing = False
 
-        if self.is_snt_mode() and self.cfg.get("snt_recheck_not_found"):
-            if not output_path.is_file() or not snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
-                raise QuietApiError("СНТ: файл перепроверки не соответствует выбранному способу парсинга.")
-            append_existing = True
+        if self.is_snt_mode():
+            output_path, append_existing = select_snt_output_path(output_path, self.cfg, self.progress_state, address_prefix, start_flat, end_flat)
             if str(self.progress_state.get("output_path") or "") != str(output_path):
                 self.progress_state = {}
-        elif resume_enabled and self.progress_state.get("output_path") and Path(str(self.progress_state.get("output_path"))).exists():
-            output_path = Path(str(self.progress_state.get("output_path"))) 
-            append_existing = True
-            self.log(f"Продолжение с места: использую прежний Excel: {output_path}")
-        elif bool(self.cfg.get("auto_output_filename", True)):
-            output_path = build_auto_output_path(output_path, address_prefix, start_flat, end_flat)
-            self.log(f"Автоимя итогового файла: {output_path}")
-
-        if self.is_snt_mode() and not append_existing and not self.cfg.get("auto_output_filename", True) and self.cfg.get("snt_append_existing", True) and output_path.is_file():
-            if snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
+            self.log(f"СНТ: {'продолжение/дозапись' if append_existing else 'новый результат'}: {output_path}")
+        else:
+            if resume_enabled and self.progress_state.get("output_path") and Path(str(self.progress_state.get("output_path"))).exists():
+                output_path = Path(str(self.progress_state.get("output_path")))
                 append_existing = True
-        if quiet_api_enabled(self.cfg) and not append_existing:
-            output_path = unique_path(output_path.with_name(output_path.stem + "_quiet" + output_path.suffix))
-            self.log(f"Тихий режим: отдельный файл результата: {output_path}")
+                self.log(f"Продолжение с места: использую прежний Excel: {output_path}")
+            elif bool(self.cfg.get("auto_output_filename", True)):
+                output_path = build_auto_output_path(output_path, address_prefix, start_flat, end_flat)
+                self.log(f"Автоимя итогового файла: {output_path}")
+            if quiet_api_enabled(self.cfg) and not append_existing:
+                output_path = unique_path(output_path.with_name(output_path.stem + "_quiet" + output_path.suffix))
+                self.log(f"Тихий режим: отдельный файл результата: {output_path}")
 
-        if self.parser_mode() == "snt" and bool(self.cfg.get("snt_append_existing", True)) and output_path.exists() and not append_existing and not bool(self.cfg.get("auto_output_filename", True)):
-            append_existing = True
-            self.log(f"СНТ: дозапись в существующий Excel: {output_path}")
-
-        if self.is_snt_mode() and append_existing and not snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
-            raise QuietApiError("СНТ: выбран Excel другого способа парсинга. Выберите отдельный файл.")
         if self.parser_mode() == "snt":
             export_format = "snt"
         elif self.parser_mode() == "full":
@@ -5953,8 +6057,10 @@ class ParserWorker(threading.Thread):
         else:
             export_format = "burmistr"
         self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format)
-        if self.is_snt_mode():
-            self.excel.wb.properties.identifier = SNT_QUIET_WORKBOOK_MARKER if quiet_api_enabled(self.cfg) else None
+        if self.is_snt_mode() and quiet_api_enabled(self.cfg):
+            self.excel.wb.properties.identifier = SNT_QUIET_WORKBOOK_MARKER
+        elif self.is_snt_mode() and self.excel.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER:
+            self.excel.wb.properties.identifier = None
         self.run_started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         self._quiet_stats = QuietApiStats() if quiet_api_enabled(self.cfg) else None
         self.metrics = {
@@ -6233,6 +6339,7 @@ class ParserWorker(threading.Thread):
                 "Спорных участков за запуск": self.metrics.get("Спорных результатов", 0),
                 "Ошибок за запуск": self.metrics.get("Ошибок", 0),
                 "Лимитов Росреестра за запуск": self.metrics.get("Лимитов Росреестра", 0),
+                "Статус очереди": self.metrics.get("Статус очереди API", "Завершена" if not self.stop_event.is_set() else "Прервана"),
                 "=== Весь итоговый файл ===": "",
             }
             try:
@@ -6262,6 +6369,8 @@ class ParserWorker(threading.Thread):
             summary.update(self.metrics)
         if quiet_api_enabled(self.cfg):
             summary.update({
+                "Временных ошибок API": self.metrics.get("Временных ошибок API", 0),
+                "Остановок тихого режима": self.metrics.get("Остановок тихого режима", 0),
                 "API: интервал после ответа (текущая настройка), сек": quiet_api_interval(self.cfg),
                 "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
                 "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
@@ -6662,10 +6771,14 @@ class ParserWorker(threading.Thread):
             self.log(f"[{idx}/{len(unit_queue)}] Ищу участок {plot}: {city} {name}")
             try:
                 self.process_snt_plot(str(plot))
+            except StopRequested:
+                break
             except Exception:
                 self.log(f"Ошибка по участку {plot}:\n{traceback.format_exc()}")
                 if self.excel:
                     self.excel.append_snt_not_found(str(plot), f"{city} {name} {plot}", "Ошибка при обработке, подробности в логе")
+            if self.stop_event.is_set():
+                break
             if not self.stop_event.is_set():
                 self.metrics["Обработано участков СНТ за запуск"] = self.metrics.get("Обработано участков СНТ за запуск", 0) + 1
                 self.mark_unit_done(plot_key)
@@ -6676,8 +6789,9 @@ class ParserWorker(threading.Thread):
     def seed_quiet_snt_cadastrals(self) -> None:
         # A partial plot may have been saved before its progress checkpoint.
         # Recover cadastral IDs only, never infer completed plots from rows.
-        if not self.cfg.get("resume_enabled", True):
+        if not (self.cfg.get("resume_enabled", True) or self.cfg.get("snt_recheck_not_found")):
             return
+        saved_cadastrals = set()
         for sheet in ("Земельные участки", "Здания"):
             if sheet not in self.excel.wb.sheetnames:
                 continue
@@ -6687,7 +6801,8 @@ class ParserWorker(threading.Thread):
                 for r in range(2, ws.max_row + 1):
                     cad = str(ws.cell(r, col).value or "").strip()
                     if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", cad):
-                        self.processed_cadastrals.add(cad)
+                        saved_cadastrals.add(cad)
+        self.processed_cadastrals = saved_cadastrals
 
     def process_quiet_snt_queue(self, unit_queue: list[str], city: str, name: str) -> None:
         stats = self.quiet_stats()
@@ -6695,8 +6810,8 @@ class ParserWorker(threading.Thread):
         self.metrics["Временных ошибок API"] = 0
         self.metrics["Остановок тихого режима"] = 0
         interrupted = False
-        self.seed_quiet_snt_cadastrals()
         try:
+            self.seed_quiet_snt_cadastrals()
             for idx, plot in enumerate(unit_queue, start=1):
                 if not self.wait_control():
                     interrupted = True
@@ -6761,7 +6876,7 @@ class ParserWorker(threading.Thread):
                 if cad in seen:
                     continue
                 seen.add(cad)
-                if self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_cadastrals", True) and cad in self.processed_cadastrals:
+                if (self.cfg.get("snt_recheck_not_found") or (self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_cadastrals", True))) and cad in self.processed_cadastrals:
                     already_saved = True
                     continue
                 if row["api_type"] not in {"PARCEL", "OKS"}:
@@ -6787,7 +6902,7 @@ class ParserWorker(threading.Thread):
                 break  # same first-successful-variant semantics as the visual mode
         if not self.wait_control():
             raise StopRequested("Остановка до сохранения участка СНТ")
-        if staged or already_saved or self.cfg.get("snt_recheck_not_found"):
+        if staged or already_saved:
             self.excel.remove_snt_not_found_rows(plot_no)
         for info, search, building in staged:
             if building:
@@ -9195,14 +9310,15 @@ class App(tk.Tk):
             return "Обычно"
         return value
 
-    def _initial_pause_preset_from_cfg(self) -> str:
+    def _initial_pause_preset_from_cfg(self, *, snt: bool = False) -> str:
         """Начальный пресет для UI: если значения совпадают с пресетом, показываем понятное имя."""
-        preset = self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно"))
-        if (self.cfg.get("quiet_api_mode") or self.cfg.get("snt_quiet_api_mode")) and preset == "Пользовательский":
+        prefix = "snt_" if snt else ""
+        preset = self._normalize_pause_preset_value(self.cfg.get(prefix + "pause_preset", "Обычно"))
+        if self.cfg.get(prefix + "quiet_api_mode") and preset == "Пользовательский":
             return preset
         try:
-            lo = float(self.cfg.get("pause_min_seconds", 3))
-            hi = float(self.cfg.get("pause_max_seconds", 7))
+            lo = float(self.cfg.get(prefix + "pause_min_seconds", 3))
+            hi = float(self.cfg.get(prefix + "pause_max_seconds", 7))
         except Exception:
             lo, hi = 3.0, 7.0
         for name, (preset_lo, preset_hi) in SPEED_PRESETS.items():
@@ -9268,7 +9384,7 @@ class App(tk.Tk):
     def _bind_speed_controls(self, preset_var: tk.StringVar, var_map: dict[str, tk.StringVar]) -> None:
         self._speed_controls_initializing = True
         try:
-            preset_var.set(self._initial_pause_preset_from_cfg())
+            preset_var.set(self._initial_pause_preset_from_cfg(snt="snt_quiet_api_interval_seconds" in var_map))
             def on_preset_change(*_args) -> None:
                 self._apply_speed_preset_to_vars(preset_var, var_map)
             preset_var.trace_add("write", on_preset_change)
@@ -10547,7 +10663,7 @@ class App(tk.Tk):
         checks.columnconfigure(0, weight=1)
         checks.columnconfigure(1, weight=1)
 
-        self.snt_search_numbered_var = tk.BooleanVar(value=bool(self.cfg.get("search_numbered_units", True)))
+        self.snt_search_numbered_var = tk.BooleanVar(value=bool(self.cfg.get("snt_search_numbered_units", True)))
         ttk.Checkbutton(checks, text="Перебирать участки по диапазону", variable=self.snt_search_numbered_var).grid(row=0, column=0, sticky="w", pady=2)
         self.snt_include_actual_var = tk.BooleanVar(value=bool(self.cfg.get("snt_include_actual", True)))
         ttk.Checkbutton(checks, text="Записывать актуальные участки", variable=self.snt_include_actual_var).grid(row=1, column=0, sticky="w", pady=2)
@@ -10560,15 +10676,15 @@ class App(tk.Tk):
         self.snt_try_address_variants_var = tk.BooleanVar(value=bool(self.cfg.get("snt_try_address_variants", False)))
         ttk.Checkbutton(checks, text="Расширенный поиск СНТ — пробовать много вариантов адреса (медленно)", variable=self.snt_try_address_variants_var).grid(row=5, column=0, sticky="w", pady=2)
 
-        self.snt_auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
+        self.snt_auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("snt_auto_output_filename", True)))
         ttk.Checkbutton(checks, text="Автоимя итогового файла по городу и названию СНТ", variable=self.snt_auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
         self.snt_append_existing_var = tk.BooleanVar(value=bool(self.cfg.get("snt_append_existing", True)))
         ttk.Checkbutton(checks, text="Дозаписывать в выбранный итоговый файл, если он уже есть", variable=self.snt_append_existing_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
-        self.snt_resume_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("resume_enabled", True)))
+        self.snt_resume_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("snt_resume_enabled", True)))
         ttk.Checkbutton(checks, text="Продолжение с места", variable=self.snt_resume_enabled_var).grid(row=2, column=1, sticky="w", padx=(30, 0), pady=2)
-        self.snt_skip_done_units_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_units", True)))
+        self.snt_skip_done_units_var = tk.BooleanVar(value=bool(self.cfg.get("snt_skip_done_units", True)))
         ttk.Checkbutton(checks, text="Пропускать уже обработанные участки", variable=self.snt_skip_done_units_var).grid(row=3, column=1, sticky="w", padx=(30, 0), pady=2)
-        self.snt_skip_done_cadastrals_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_cadastrals", True)))
+        self.snt_skip_done_cadastrals_var = tk.BooleanVar(value=bool(self.cfg.get("snt_skip_done_cadastrals", True)))
         ttk.Checkbutton(checks, text="Пропускать уже найденные кадастровые номера", variable=self.snt_skip_done_cadastrals_var).grid(row=4, column=1, sticky="w", padx=(30, 0), pady=2)
 
         service, _toggle_snt_service = self._make_collapsible_section(frm, "Служебные настройки СНТ", visible=False)
@@ -10587,7 +10703,7 @@ class App(tk.Tk):
         opts = ttk.LabelFrame(frm, text="Скорость работы", padding=(8, 6))
         opts.pack(fill=tk.X, pady=(10, 0))
         ttk.Label(opts, text="Пресет").grid(row=0, column=0, padx=(0, 6), pady=3, sticky="w")
-        self.snt_pause_preset_var = tk.StringVar(value=self._initial_pause_preset_from_cfg())
+        self.snt_pause_preset_var = tk.StringVar(value=self._initial_pause_preset_from_cfg(snt=True))
         pause_combo = ttk.Combobox(opts, textvariable=self.snt_pause_preset_var, values=SPEED_PRESET_VALUES, width=18, state="readonly")
         pause_combo.grid(row=0, column=1, padx=(0, 14), pady=3, sticky="w")
         ttk.Label(opts, text="Обычно достаточно этого пресета. Ручные значения раскрываются ниже.", foreground="#555555").grid(row=0, column=2, sticky="w", pady=3)
@@ -10607,7 +10723,7 @@ class App(tk.Tk):
             row = idx // 3
             col = (idx % 3) * 2
             ttk.Label(speed_grid, text=label).grid(row=row, column=col, padx=(0, 4), pady=3, sticky="w")
-            var = tk.StringVar(value=str(self.cfg.get(key, "")))
+            var = tk.StringVar(value=str(self.cfg.get("snt_" + key, self.cfg.get(key, ""))))
             self.snt_vars[key] = var
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
@@ -10739,6 +10855,12 @@ class App(tk.Tk):
         cfg["pause_preset"] = preset
         if preset in SPEED_PRESETS:
             cfg["pause_min_seconds"], cfg["pause_max_seconds"] = SPEED_PRESETS[preset]
+        for key, default, minimum in (
+            ("snt_quiet_api_interval_seconds", 3.0, QUIET_MIN_INTERVAL_SECONDS),
+            ("snt_quiet_limit_initial_seconds", 600.0, QUIET_LIMIT_INITIAL_MIN),
+            ("snt_quiet_limit_repeat_seconds", 120.0, QUIET_LIMIT_REPEAT_MIN),
+        ):
+            cfg[key] = quiet_seconds(cfg.get(key), default, minimum)
         return cfg
 
     def save_snt_settings(self) -> dict[str, Any]:
@@ -10756,22 +10878,21 @@ class App(tk.Tk):
             "snt_only_land", "snt_write_not_found", "snt_try_address_variants",
             "snt_append_existing", "snt_quiet_api_mode",
             "snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds",
-            "search_numbered_units", "auto_output_filename", "resume_enabled",
-            "skip_done_units", "skip_done_cadastrals",
-            "pause_preset", "pause_min_seconds", "pause_max_seconds",
-            "retry_count", "retry_delay_seconds", "rate_limit_pause_seconds", "rate_limit_retry_count",
             "browser_profile_dir", "browser_channel", "service_url", "login_url",
         }
         for key in persist_keys:
             if key in cfg:
                 self.cfg[key] = cfg[key]
+        for key in SNT_SHARED_SETTINGS:
+            self.cfg["snt_" + key] = cfg[key]
         if str(self.cfg.get("parser_mode") or "").strip() == "snt":
             self.cfg["parser_mode"] = "oss"
         save_config(self.config_path, sanitize_loaded_config(self.cfg))
         self.cfg = sanitize_loaded_config(self.cfg)
         self.update_snt_progress_label()
         self.log(f"Настройки СНТ сохранены: {self.config_path}")
-        self.apply_live_settings_to_worker(log_message=False)
+        if self.worker and self.worker.is_alive() and self.worker.cfg.get("parser_mode") == "snt":
+            self.apply_live_settings_to_worker(log_message=False)
         return cfg
 
     def current_snt_progress_path(self) -> Path:
@@ -10786,6 +10907,9 @@ class App(tk.Tk):
             pass
 
     def reset_snt_progress_from_ui(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Завершите текущую задачу перед сбросом прогресса СНТ.")
+            return
         path = self.current_snt_progress_path()
         if not path.exists():
             messagebox.showinfo(APP_TITLE, f"Служебный файл прогресса СНТ не найден:\n{path}")
@@ -10826,6 +10950,9 @@ class App(tk.Tk):
         return None
 
     def start_snt_recheck_not_found(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Завершите текущую задачу перед перепроверкой.")
+            return
         result_path = self.resolve_snt_result_path_for_recheck()
         if not result_path:
             messagebox.showwarning(APP_TITLE, "Не найден итоговый файл СНТ выбранного способа парсинга для перепроверки.")
@@ -10872,6 +10999,9 @@ class App(tk.Tk):
         self.log("Старт перепроверки не найденных участков СНТ.")
 
     def start_snt_worker(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Парсер уже запущен.")
+            return
         cfg = self.save_snt_settings()
         if self.worker and self.worker.is_alive():
             if getattr(self.worker, "idle", False):
@@ -11691,7 +11821,10 @@ class App(tk.Tk):
                 raise ValueError("Профиль не является JSON-объектом")
             # Legacy profiles stored the former on-by-default value.
             # A profile saved after the migration retains the user's explicit choice.
-            persist_oss_transport(self.config_path, cfg.get("quiet_api_mode") is True)
+            choices = {"quiet_api_mode": cfg.get("quiet_api_mode") is True}
+            if "snt_quiet_api_mode" in cfg:
+                choices["snt_quiet_api_mode"] = cfg["snt_quiet_api_mode"] is True
+            persist_transport_preferences(self.config_path, choices)
             self.cfg = dict(self.cfg, **migrate_legacy_address_variants(cfg))
             for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
                 self.cfg[key] = cfg.get(key, DEFAULT_CONFIG[key])
@@ -11699,8 +11832,9 @@ class App(tk.Tk):
                 if key in self.cfg:
                     var.set(str(self.cfg.get(key, "")))
             for key, var in getattr(self, "snt_vars", {}).items():
-                if key in self.cfg:
-                    var.set(str(self.cfg.get(key, "")))
+                stored_key = "snt_" + key if key in SNT_SHARED_SETTINGS else key
+                if stored_key in self.cfg:
+                    var.set(str(self.cfg.get(stored_key, "")))
             for key, var in getattr(self, "snt_update_vars", {}).items():
                 if key in self.cfg:
                     var.set(str(self.cfg.get(key, "")))
@@ -11708,12 +11842,18 @@ class App(tk.Tk):
             self.try_variants_var.set(bool(self.cfg.get("try_address_variants", False)))
             self.quiet_api_var.set(cfg.get("quiet_api_mode") is True)
             self.cfg["quiet_api_mode"] = self.quiet_api_var.get()
+            if hasattr(self, "snt_quiet_api_var"):
+                self.snt_quiet_api_var.set(self.cfg.get("snt_quiet_api_mode") is True)
             self.strict_street_var.set(bool(self.cfg.get("strict_street_match", False)))
             self.strict_house_var.set(bool(self.cfg.get("strict_house_match", True)))
             self.include_unnumbered_var.set(bool(self.cfg.get("include_unnumbered_house_objects", False)))
             self.auto_output_filename_var.set(bool(self.cfg.get("auto_output_filename", True)))
             if hasattr(self, "snt_auto_output_filename_var"):
-                self.snt_auto_output_filename_var.set(bool(self.cfg.get("auto_output_filename", True)))
+                self.snt_auto_output_filename_var.set(bool(self.cfg.get("snt_auto_output_filename", True)))
+            for key, attr in (("search_numbered_units", "snt_search_numbered_var"), ("resume_enabled", "snt_resume_enabled_var"),
+                              ("skip_done_units", "snt_skip_done_units_var"), ("skip_done_cadastrals", "snt_skip_done_cadastrals_var")):
+                if hasattr(self, attr):
+                    getattr(self, attr).set(bool(self.cfg.get("snt_" + key, True)))
             if hasattr(self, "snt_append_existing_var"):
                 self.snt_append_existing_var.set(bool(self.cfg.get("snt_append_existing", True)))
             if hasattr(self, "snt_include_actual_var"):
@@ -11733,9 +11873,11 @@ class App(tk.Tk):
                 self.oss_export_format_var.set(OSS_EXPORT_FORMAT_LABELS.get(str(self.cfg.get("oss_export_format") or "burmistr"), "Burmistr"))
             self.pause_preset_var.set(self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно")))
             if hasattr(self, "snt_pause_preset_var"):
-                self.snt_pause_preset_var.set(self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно")))
+                self.snt_pause_preset_var.set(self._normalize_pause_preset_value(self.cfg.get("snt_pause_preset", "Обычно")))
             self._refresh_oss_transport_ui()
+            self._refresh_snt_transport_ui()
             self.update_progress_label()
+            self.update_snt_progress_label()
             self.refresh_profiles()
             self.profile_var.set(path.stem)
             self.log(f"Профиль загружен: {path}")
@@ -12086,7 +12228,8 @@ class App(tk.Tk):
             for key in safe_keys:
                 if key in new_cfg:
                     worker.cfg[key] = new_cfg[key]
-                    self.cfg[key] = new_cfg[key]
+                    stored_key = "snt_" + key if worker.cfg.get("parser_mode") == "snt" and key in SNT_SHARED_SETTINGS else key
+                    self.cfg[stored_key] = new_cfg[key]
             if log_message:
                 self.log("Настройки скорости/поиска применены к текущей задаче.")
         except Exception as e:

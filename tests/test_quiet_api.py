@@ -803,6 +803,141 @@ class TestQuietSnt(unittest.TestCase):
         w.excel.append_snt_not_found.assert_called_once()
 
 
+    def test_old_snt_settings_migrate_then_remain_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            app.save_config(path, {"pause_preset": "Медленно", "pause_min_seconds": 6, "pause_max_seconds": 12, "resume_enabled": False})
+            cfg = app.load_config(path)
+            self.assertEqual(cfg["snt_pause_preset"], "Медленно")
+            self.assertFalse(cfg["snt_resume_enabled"])
+            cfg.update(pause_preset="Быстро", pause_min_seconds=1, pause_max_seconds=3, resume_enabled=True)
+            app.save_config(path, cfg)
+            reloaded = app.load_config(path)
+            self.assertEqual(reloaded["snt_pause_min_seconds"], 6)
+            self.assertFalse(reloaded["snt_resume_enabled"])
+
+    def test_output_routing_never_overwrites_other_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            visual, quiet = root / "synthetic.xlsx", root / "synthetic_quiet.xlsx"
+            for path, is_quiet in ((visual, False), (quiet, True)):
+                x = app.ExcelOutput(root / "absent.xlsx", path, Mock(), export_format="snt")
+                if is_quiet:
+                    x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+                x.save()
+            cfg = {"parser_mode": "snt", "snt_quiet_api_mode": True, "auto_output_filename": False, "snt_append_existing": True}
+            before = visual.read_bytes(), quiet.read_bytes()
+            new_path, append = app.select_snt_output_path(visual, cfg, {}, "Synthetic", 1, 10)
+            self.assertNotIn(new_path, (visual, quiet))
+            self.assertFalse(append)
+            self.assertEqual(app.select_snt_output_path(quiet, cfg, {}, "Synthetic", 1, 10), (quiet, True))
+            with self.assertRaises(app.QuietApiError):
+                app.select_snt_output_path(quiet, dict(cfg, snt_quiet_api_mode=False, snt_append_existing=False), {}, "Synthetic", 1, 10)
+            with self.assertRaises(app.QuietApiError):
+                app.select_snt_output_path(visual, dict(cfg, snt_recheck_not_found=True), {}, "Synthetic", 1, 10)
+            self.assertEqual(app.select_snt_output_path(quiet, dict(cfg, snt_recheck_not_found=True), {"output_path": str(visual)}, "Synthetic", 1, 10), (quiet, True))
+            self.assertEqual((visual.read_bytes(), quiet.read_bytes()), before)
+
+    def test_atomic_save_failure_preserves_previous_workbook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "synthetic.xlsx"
+            wb = Workbook()
+            wb.active["A1"] = "before"
+            app.atomic_save_workbook(wb, out)
+            previous = out.read_bytes()
+            wb.active["A1"] = "after"
+            with patch.object(app.os, "replace", side_effect=OSError("synthetic blocked write")):
+                with self.assertRaises(OSError):
+                    app.atomic_save_workbook(wb, out)
+            self.assertEqual(out.read_bytes(), previous)
+            self.assertEqual(list(Path(tmp).glob(".rosreestr-*")), [])
+
+    def test_recheck_does_not_remove_placeholder_when_nothing_found_and_write_disabled(self):
+        w = self.make_worker()
+        w.cfg.update(snt_recheck_not_found=True, snt_write_not_found=False)
+        w.quiet_request = Mock(return_value=[])
+        w.process_quiet_snt_plot(self.PLOT)
+        w.excel.remove_snt_not_found_rows.assert_not_called()
+        w.excel.append_snt_not_found.assert_not_called()
+
+    def test_queue_real_workbook_checkpoint_and_resume_after_second_card_failure(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "synthetic_quiet.xlsx"
+            w = self.make_worker()
+            w.cfg.update(resume_enabled=True, pause_min_seconds=0, pause_max_seconds=0)
+            w.stop_event = threading.Event()
+            w.done_units = set()
+            w.progress_state = {}
+            w.progress_path = root / "state.json"
+            w.metrics = {"Участков в диапазоне": 2, "Обработано участков СНТ за запуск": 0, "Пропущено как уже обработанные": 0, "Ошибок": 0}
+            w.excel = app.ExcelOutput(root / "absent.xlsx", out, Mock(), export_format="snt")
+            w.excel.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+            address9 = self.ADDRESS.replace("участок 8", "участок 9")
+            c3 = "00:00:000000:1003"
+            p2, p3 = self.payload(C2), self.payload(c3, status="0")
+            for p in (p2, p3):
+                p["elements"][0]["address"]["readableAddress"] = address9
+            w.quiet_request = Mock(side_effect=[
+                [dict(search_item(C1, self.ADDRESS), type="PARCEL")], self.payload(),
+                [dict(search_item(C2, address9), type="PARCEL"), dict(search_item(c3, address9, False), type="PARCEL")],
+                p2, {"count": 0, "elements": []}])
+            w.process_quiet_snt_queue(["8","9"], self.CITY, self.NAME)
+            self.assertTrue(w._quiet_task_interrupted)
+            self.assertEqual(w.done_units, {"8"})
+            self.assertEqual(w.metrics["Обработано участков СНТ за запуск"], 1)
+            self.assertEqual(w.load_progress_state(w.progress_path)["done_units"], ["8"])
+            wb = load_workbook(out)
+            self.assertEqual(wb["Земельные участки"].max_row, 2)
+            wb.close()
+            # Simulate fresh launch with same Excel and progress, including a stale ID.
+            w2 = self.make_worker()
+            w2.cfg.update(w.cfg)
+            w2.stop_event = threading.Event()
+            w2.progress_path = w.progress_path
+            w2.progress_state = w2.load_progress_state(w2.progress_path)
+            w2.done_units = set(w2.progress_state["done_units"])
+            w2.processed_cadastrals = {C1, C2}
+            w2.metrics = {"Участков в диапазоне": 2, "Обработано участков СНТ за запуск": 0, "Пропущено как уже обработанные": 0, "Ошибок": 0}
+            w2.excel = app.ExcelOutput(root / "absent.xlsx", out, Mock(), append_existing=True, export_format="snt")
+            w2.quiet_request = Mock(side_effect=[
+                [dict(search_item(C2, address9), type="PARCEL"), dict(search_item(c3, address9, False), type="PARCEL")], p2, p3])
+            w2.process_quiet_snt_queue(["8","9"], self.CITY, self.NAME)
+            self.assertFalse(w2._quiet_task_interrupted)
+            self.assertEqual(w2.done_units, {"8", "9"})
+            self.assertEqual(w2.metrics["Обработано участков СНТ за запуск"], 1)
+            self.assertEqual(w2.metrics["Пропущено как уже обработанные"], 1)
+            wb = load_workbook(out)
+            self.assertEqual(wb["Земельные участки"].max_row, 4)
+            self.assertEqual({wb["Земельные участки"].cell(i, 3).value for i in range(2, 5)}, {C1, C2, c3})
+            wb.close()
+
+    def test_summary_snt_includes_actual_count_and_api_status(self):
+        import threading
+        w = self.make_worker()
+        w.stop_event = threading.Event()
+        w.run_started_at = "synthetic"
+        w.metrics.update({"Участков в диапазоне": 100, "Обработано участков СНТ за запуск": 37,
+                          "Пропущено как уже обработанные": 1, "Статус очереди API": "Прервана", "Временных ошибок API": 2})
+        w.excel.write_summary = Mock()
+        w.excel.snt_result_totals = Mock(return_value={})
+        w.write_run_summary("Synthetic", 1, 100)
+        result = w.excel.write_summary.call_args.args[0]
+        self.assertEqual(result["Обработано в текущем запуске"], 37)
+        self.assertEqual(result["Осталось в очереди"], 62)
+        self.assertEqual(result["Статус очереди"], "Прервана")
+        self.assertEqual(result["Временных ошибок API"], 2)
+
+    def test_visual_vri_never_returns_next_field_header(self):
+        self.assertEqual(app.snt_permitted_use_from_text("Вид разрешенного использования\nКадастровая стоимость (руб)\n100"), "")
+        self.assertEqual(app.snt_permitted_use_from_text("Вид разрешенного\nиспользования\nДля сада\nКадастровая стоимость (руб)"), "Для сада")
+        self.assertEqual(app.snt_permitted_use_from_text("Вид разрешённого использования: Для сада"), "Для сада")
+
+    def test_oks_must_not_be_flat(self):
+        with self.assertRaises(app.QuietApiError):
+            self.parse(self.payload(kind="002001003000"), self.candidate(kind="OKS"))
+
 
 if __name__ == "__main__":
     unittest.main()
