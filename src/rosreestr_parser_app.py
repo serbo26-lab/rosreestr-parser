@@ -2392,6 +2392,10 @@ class QuietApiError(RuntimeError):
     """Stop the experimental task without retrying, marking done or bypassing restrictions."""
 
 
+class QuietApiRateLimit(QuietApiError):
+    """The service explicitly signalled a request limit; no automatic retry."""
+
+
 def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
     mode = str(cfg.get("parser_mode") or "oss")
     return (
@@ -5796,6 +5800,12 @@ class ParserWorker(threading.Thread):
         unit_queue = build_full_unit_queue(start_flat, end_flat, extra_numbers, manual_numbers, manual_file_path, include_range=search_numbered)
 
         quiet_interrupted = False
+        quiet_mode = quiet_api_enabled(self.cfg)
+        if quiet_mode:
+            self.metrics["Номеров в очереди API"] = len(unit_queue)
+            self.metrics["Обработано номеров API за запуск"] = 0
+            self.metrics["Пропущено по прогрессу API"] = 0
+            self.metrics["Осталось номеров API"] = len(unit_queue)
         if unit_queue:
             if search_numbered:
                 self.log(f"Этап 1: поиск квартир/помещений. Очередь: {len(unit_queue)} номеров.")
@@ -5818,6 +5828,9 @@ class ParserWorker(threading.Thread):
                     flat_key = (clean_unit_number(flat) or str(flat)).upper()
                     if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_units", True)) and flat_key in getattr(self, "done_units", set()):
                         self.log(f"[{idx}/{len(unit_queue)}] Пропуск помещения {flat}: уже обработано по файлу прогресса.")
+                        if quiet_mode:
+                            self.metrics["Пропущено по прогрессу API"] += 1
+                            self.metrics["Осталось номеров API"] -= 1
                         continue
                     search_addresses = build_search_addresses(address_prefix, str(flat), enabled=try_variants)
                     primary_address = search_addresses[0] if search_addresses else f"{address_prefix} {flat}".strip()
@@ -5836,8 +5849,11 @@ class ParserWorker(threading.Thread):
                         quiet_interrupted = True
                         self.log(f"Тихий режим остановлен: {e} Текущий номер не отмечен обработанным. Проверьте браузер и ограничения сервиса перед новым запуском.")
                         self.metrics["Остановок тихого режима"] = self.metrics.get("Остановок тихого режима", 0) + 1
+                        limited = isinstance(e, QuietApiRateLimit)
+                        if limited:
+                            self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
                         if self.excel:
-                            self.excel.append_error(str(flat), primary_address, "Тихий режим остановлен", str(e))
+                            self.excel.append_error(str(flat), primary_address, "Лимит Росреестра" if limited else "Тихий режим остановлен", str(e))
                         break
                     except StopRequested:
                         quiet_interrupted = quiet_api_enabled(self.cfg)
@@ -5855,6 +5871,8 @@ class ParserWorker(threading.Thread):
                             self.excel.save()
                         # process_flat returned normally, so the unit is complete even if Stop arrived just after it.
                         self.mark_unit_done(str(flat))
+                        self.metrics["Обработано номеров API за запуск"] += 1
+                        self.metrics["Осталось номеров API"] -= 1
                     else:
                         if not self.stop_event.is_set():
                             self.mark_unit_done(str(flat))
@@ -5881,6 +5899,7 @@ class ParserWorker(threading.Thread):
         self._quiet_task_interrupted = quiet_api_enabled(self.cfg) and (quiet_interrupted or self.stop_event.is_set())
         if quiet_api_enabled(self.cfg):
             self.metrics["Статус очереди API"] = "Прервана" if self._quiet_task_interrupted else "Завершена"
+            self.log(f"Очередь API: всего {len(unit_queue)}, обработано за запуск {self.metrics['Обработано номеров API за запуск']}, пропущено по прогрессу {self.metrics['Пропущено по прогрессу API']}, осталось {self.metrics['Осталось номеров API']}.")
         if self.excel:
             try:
                 self.excel.validate_result()
@@ -7171,8 +7190,19 @@ class ParserWorker(threading.Thread):
                             options.body = JSON.stringify(params);
                         }
                         const response = await fetch(url, options);
-                        if (!response.ok) return {status: response.status};
-                        if (!(response.headers.get("content-type") || "").toLowerCase().includes("application/json"))
+                        const isJson = (response.headers.get("content-type") || "").toLowerCase().includes("application/json");
+                        if (!response.ok) {
+                            let limited = response.status === 429;
+                            if (!limited && isJson) {
+                                try {
+                                    const error = await response.json();
+                                    limited = typeof error?.error === "string" &&
+                                        error.error.toLowerCase().includes("превышен лимит обращений");
+                                } catch (_) {}
+                            }
+                            return {status: response.status, limited};
+                        }
+                        if (!isJson)
                             return {status: response.status, invalid: true};
                         return {status: response.status, payload: await response.json()};
                     } catch (_) {
@@ -7193,6 +7223,8 @@ class ParserWorker(threading.Thread):
         if not isinstance(result, dict) or type(result.get("status")) is not int:
             raise QuietApiError("API: неизвестный ответ транспорта.")
         status = result["status"]
+        if status == 429 or (status != 200 and result.get("limited") is True):
+            raise QuietApiRateLimit(f"Росреестр ограничил обращения (HTTP {status}). Продолжите вручную после снятия ограничения; автоматического повтора нет.")
         if status != 200 or result.get("invalid") or "payload" not in result:
             raise QuietApiError(f"API: HTTP {status}, не получен ожидаемый JSON. Не повторяем запрос автоматически.")
         return result["payload"]

@@ -402,5 +402,24 @@ class TestQuietInactiveEmptyCard(unittest.TestCase):
         self.assertEqual(w.excel.append_error.call_args.args[2], "Пропущено")
 
 
+
+class TestQuietLimitReporting(unittest.TestCase):
+    def test_explicit_limit_is_distinct_and_never_retried(self):
+        for result in ({"status": 429}, {"status": 503, "limited": True}):
+            w = worker_shell()
+            w.page = SimpleNamespace(evaluate=Mock(return_value=result))
+            with self.assertRaises(app.QuietApiRateLimit):
+                w.quiet_request(app.QUIET_CARD_PATH, {})
+            w.page.evaluate.assert_called_once()
+
+    def test_generic_service_unavailability_is_not_reported_as_limit(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 503, "limited": False}))
+        with self.assertRaises(app.QuietApiError) as raised:
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        self.assertNotIsInstance(raised.exception, app.QuietApiRateLimit)
+        w.page.evaluate.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
