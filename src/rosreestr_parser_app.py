@@ -5380,6 +5380,8 @@ class ParserWorker(threading.Thread):
 
         house = house_address_from_prefix(address_prefix) or address_prefix or "house"
         mode_prefix = mode if mode in {"oss", "full", "cadastral"} else "oss"
+        if quiet_api_enabled(self.cfg):
+            mode_prefix += "_quiet"
         slug = filename_slug(f"{mode_prefix}_{house}_kv_{start_flat}-{end_flat}") or f"progress_{mode_prefix}"
         return base / "state" / f"progress_{slug}.json"
 
@@ -5547,6 +5549,10 @@ class ParserWorker(threading.Thread):
             output_path = build_auto_output_path(output_path, address_prefix, start_flat, end_flat)
             self.log(f"Автоимя итогового файла: {output_path}")
 
+        if quiet_api_enabled(self.cfg) and not append_existing:
+            output_path = unique_path(output_path.with_name(output_path.stem + "_quiet" + output_path.suffix))
+            self.log(f"Тихий режим: отдельный файл результата: {output_path}")
+
         if self.parser_mode() == "snt" and bool(self.cfg.get("snt_append_existing", True)) and output_path.exists() and not append_existing and not bool(self.cfg.get("auto_output_filename", True)):
             append_existing = True
             self.log(f"СНТ: дозапись в существующий Excel: {output_path}")
@@ -5632,6 +5638,12 @@ class ParserWorker(threading.Thread):
                 pass
 
         self.open_service_page()
+        self._quiet_numbered_active = False
+        self._quiet_last_request = None
+        if quiet_api_enabled(self.cfg):
+            self.log("Тихий режим (экспериментальный): авторизованный браузер остаётся открытым, поиск выполняется последовательными запросами API.")
+        elif self.cfg.get("quiet_api_mode") and self.parser_mode() != "snt":
+            self.log("Тихий режим недоступен для этой комбинации настроек; используется обычный режим.")
 
         if self.is_snt_mode():
             self.process_snt_mode(start_flat, end_flat)
@@ -5696,15 +5708,35 @@ class ParserWorker(threading.Thread):
                         self.log("  Варианты поиска: " + " | ".join(search_addresses))
                     try:
                         self.metrics["Заданий всего"] = self.metrics.get("Заданий всего", 0) + 1
-                        self.process_flat(str(flat), search_addresses)
+                        if quiet_api_enabled(self.cfg):
+                            self._quiet_numbered_active = True
+                        try:
+                            self.process_flat(str(flat), search_addresses)
+                        finally:
+                            self._quiet_numbered_active = False
+                    except QuietApiError as e:
+                        self.log(f"Тихий режим остановлен: {e} Текущий номер не отмечен обработанным. Проверьте браузер и ограничения сервиса перед новым запуском.")
+                        self.metrics["Остановок тихого режима"] = self.metrics.get("Остановок тихого режима", 0) + 1
+                        break
+                    except StopRequested:
+                        break
                     except Exception:
                         self.log(f"Ошибка по помещению {flat}:\n{traceback.format_exc()}")
                         if self.excel:
                             self.excel.append_error(str(flat), primary_address, "Ошибка", "Исключение при обработке. Подробности в логе.")
-                    if not self.stop_event.is_set():
-                        self.mark_unit_done(str(flat))
-                    if self.excel and self.cfg.get("save_after_each_flat", True):
-                        self.excel.save()
+                        if quiet_api_enabled(self.cfg):
+                            self.log("Тихий режим остановлен, номер не отмечен обработанным.")
+                            break
+                    if quiet_api_enabled(self.cfg):
+                        if self.excel:
+                            self.excel.save()
+                        if not self.stop_event.is_set():
+                            self.mark_unit_done(str(flat))
+                    else:
+                        if not self.stop_event.is_set():
+                            self.mark_unit_done(str(flat))
+                        if self.excel and self.cfg.get("save_after_each_flat", True):
+                            self.excel.save()
                     self.human_delay()
         else:
             if search_numbered:
@@ -5781,6 +5813,7 @@ class ParserWorker(threading.Thread):
                 "Дата/время окончания": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
                 "Адрес до номера": address_prefix,
                 "Режим парсинга": PARSER_MODE_LABELS.get(str(self.cfg.get("parser_mode") or "oss"), str(self.cfg.get("parser_mode") or "oss")),
+                "Способ получения данных": "Тихий API (экспериментальный)" if quiet_api_enabled(self.cfg) else "Обычный браузер",
                 "Диапазон": f"{start_flat}–{end_flat}",
                 "Дополнительные номера": str(self.cfg.get("extra_unit_numbers") or "").strip(),
                 "Ручная очередь": str(self.cfg.get("manual_unit_numbers") or "").strip(),
@@ -6973,6 +7006,76 @@ class ParserWorker(threading.Thread):
                     return
                 attempt += 1
 
+
+    def quiet_request(self, path: str, params: dict[str, Any]) -> Any:
+        """Same-origin sequential read-only calls inside the existing manually authorized page."""
+        if path not in {QUIET_SEARCH_PATH, QUIET_CARD_PATH}:
+            raise QuietApiError("API: неизвестный маршрут.")
+        if not self.wait_control():
+            raise StopRequested("Остановка до API-запроса")
+        if self.page is None:
+            raise QuietApiError("Браузер закрыт.")
+        if self.detect_captcha() or self.is_login_page() or self.detect_rate_limit():
+            raise QuietApiError("В браузере требуется авторизация, капча или обнаружен лимит.")
+        previous = getattr(self, "_quiet_last_request", None)
+        if previous is not None:
+            remaining = QUIET_MIN_INTERVAL_SECONDS - (time.monotonic() - previous)
+            if remaining > 0 and not self.controlled_sleep(remaining):
+                raise StopRequested("Остановка перед следующим API-запросом")
+        if not self.wait_control():
+            raise StopRequested("Остановка перед API-запросом")
+        self._quiet_last_request = time.monotonic()
+        try:
+            result = self.page.evaluate(
+                """
+                async ({origin, path, params, search}) => {
+                    if (location.origin !== origin) return {status: 0};
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), 30000);
+                    try {
+                        const url = new URL(path, origin);
+                        const options = {method: search ? "GET" : "POST", credentials: "same-origin",
+                            redirect: "error", cache: "no-store", signal: controller.signal,
+                            headers: {"Accept": "application/json"}};
+                        if (search) {
+                            for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+                        } else {
+                            options.headers["Content-Type"] = "application/json;charset=UTF-8";
+                            options.body = JSON.stringify(params);
+                        }
+                        const response = await fetch(url, options);
+                        if (!response.ok) return {status: response.status};
+                        if (!(response.headers.get("content-type") || "").toLowerCase().includes("application/json"))
+                            return {status: response.status, invalid: true};
+                        return {status: response.status, payload: await response.json()};
+                    } catch (_) {
+                        return {status: 0};
+                    } finally {
+                        clearTimeout(timer);
+                    }
+                }
+                """,
+                {"origin": QUIET_ORIGIN, "path": path, "params": params, "search": path == QUIET_SEARCH_PATH},
+            )
+        except Exception:
+            raise QuietApiError("API-запрос не завершён: браузер или сеть недоступны.") from None
+        if not self.wait_control():
+            raise StopRequested("Остановка после API-запроса")
+        if self.detect_captcha() or self.is_login_page() or self.detect_rate_limit():
+            raise QuietApiError("В браузере требуется ручное действие или обнаружен лимит.")
+        if not isinstance(result, dict) or type(result.get("status")) is not int:
+            raise QuietApiError("API: неизвестный ответ транспорта.")
+        status = result["status"]
+        if status != 200 or result.get("invalid") or "payload" not in result:
+            raise QuietApiError(f"API: HTTP {status}, не получен ожидаемый JSON. Не повторяем запрос автоматически.")
+        return result["payload"]
+
+    def quiet_card_for_candidate(self, candidate: dict[str, Any], flat_no: str, search_address: str) -> ObjectInfo:
+        payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [candidate["cad"]]})
+        return quiet_api_card(payload, candidate, flat_no, search_address,
+                              strict_street=bool(self.cfg.get("strict_street_match", False)),
+                              strict_house=bool(self.cfg.get("strict_house_match", True)))
+
     def process_flat(self, flat_no: str, search_addresses: str | list[str]) -> None:
         assert self.page is not None
         assert self.excel is not None
@@ -7005,18 +7108,22 @@ class ParserWorker(threading.Thread):
                     if variant_idx > 1:
                         self.log(f"  Пробую вариант адреса {variant_idx}/{len(variants)}: {search_address}")
 
-                    self.open_service_page()
-                    self.fill_search_address(search_address)
-                    self.click_find()
-                    self.wait_results()
-
-                    if self.detect_captcha():
-                        if not self.wait_manual_continue("Появилась капча. Введите её вручную в браузере."):
-                            return
+                    if getattr(self, "_quiet_numbered_active", False):
+                        rows = quiet_api_search_rows(self.quiet_request(QUIET_SEARCH_PATH, {"term": search_address, "objType": "all"}))
+                        candidates = self.filter_numbered_candidates(rows, search_address, flat_no)
+                    else:
+                        self.open_service_page()
+                        self.fill_search_address(search_address)
                         self.click_find()
                         self.wait_results()
 
-                    candidates = self.collect_candidates(search_address, flat_no)
+                        if self.detect_captcha():
+                            if not self.wait_manual_continue("Появилась капча. Введите её вручную в браузере."):
+                                return
+                            self.click_find()
+                            self.wait_results()
+
+                        candidates = self.collect_candidates(search_address, flat_no)
                     if not candidates:
                         continue
 
@@ -7041,6 +7148,13 @@ class ParserWorker(threading.Thread):
                         unique_candidates.append(candidate)
 
                     compare_multiple = len(unique_candidates) > 1
+                    api_cards: dict[str, ObjectInfo] = {}
+                    if getattr(self, "_quiet_numbered_active", False):
+                        for candidate in unique_candidates:
+                            cad = candidate["cad"]
+                            if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)) and cad in getattr(self, "processed_cadastrals", set()):
+                                continue
+                            api_cards[cad] = self.quiet_card_for_candidate(candidate, flat_no, search_address)
                     verified_rooms: list[ObjectInfo] = []
                     for candidate in unique_candidates:
                         if not self.wait_control():
@@ -7049,7 +7163,10 @@ class ParserWorker(threading.Thread):
                         if bool(self.cfg.get("resume_enabled", True)) and bool(self.cfg.get("skip_done_cadastrals", True)) and cand_cad and cand_cad in getattr(self, "processed_cadastrals", set()):
                             self.log(f"  Пропуск КН {cand_cad}: уже был обработан ранее.")
                             continue
-                        info = self.open_candidate_and_parse(candidate, flat_no, search_address)
+                        if getattr(self, "_quiet_numbered_active", False):
+                            info = api_cards.get(cand_cad)
+                        else:
+                            info = self.open_candidate_and_parse(candidate, flat_no, search_address)
                         if not info:
                             continue
                         if "погаш" in normalize_text(info.status):
@@ -7153,6 +7270,8 @@ class ParserWorker(threading.Thread):
                 self.excel.append_error(flat_no, primary_address, "Не найдено", "Нет точного совпадения адреса по всем вариантам")
                 return
 
+            except QuietApiError:
+                raise
             except RateLimitError as e:
                 rate_limit_hits += 1
                 if rate_limit_hits > rate_limit_retry_count:
@@ -7168,6 +7287,8 @@ class ParserWorker(threading.Thread):
             except StopRequested:
                 raise
             except Exception as e:
+                if getattr(self, "_quiet_numbered_active", False):
+                    raise QuietApiError("Не удалось обработать сведения API. Требуется ручная проверка.") from None
                 self.log(f"  Попытка {attempt}/{retry_count} не удалась: {e}")
                 if attempt < retry_count:
                     self.log(f"  Повтор через {self.cfg.get('retry_delay_seconds')} сек.")
@@ -7392,6 +7513,9 @@ class ParserWorker(threading.Thread):
             """
         )
 
+        return self.filter_numbered_candidates(rows, search_address, flat_no)
+
+    def filter_numbered_candidates(self, rows: list[dict[str, Any]], search_address: str, flat_no: str | None = None) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
         q_house = extract_house_no(search_address)
         self.log(f"  Строк в выдаче с кадастровыми номерами: {len(rows)}")
@@ -7622,6 +7746,8 @@ class ParserWorker(threading.Thread):
         raise RuntimeError(f"Не удалось кликнуть результат {cad}: " + " | ".join(errors[-3:]))
 
     def back_to_results(self) -> None:
+        if getattr(self, "_quiet_numbered_active", False):
+            return
         assert self.page is not None
         try:
             self.page.go_back(wait_until="domcontentloaded", timeout=30000)
@@ -8679,6 +8805,8 @@ class App(tk.Tk):
         self.include_unnumbered_var = tk.BooleanVar(value=bool(self.cfg.get("include_unnumbered_house_objects", False)))
         self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Поиск помещений без номеров: голый адрес дома после диапазона", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
+        self.quiet_api_var = tk.BooleanVar(value=self.cfg.get("quiet_api_mode") is True)
+        ttk.Checkbutton(advanced_grid, text="Тихий режим API (экспериментальный, ОСС/Burmistr и только КН)", variable=self.quiet_api_var).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
         ttk.Checkbutton(advanced_grid, text="Автоимя итогового файла по адресу дома", variable=self.auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
@@ -10654,6 +10782,7 @@ class App(tk.Tk):
                     var.set(str(self.cfg.get(key, "")))
             self.search_numbered_var.set(bool(self.cfg.get("search_numbered_units", True)))
             self.try_variants_var.set(bool(self.cfg.get("try_address_variants", False)))
+            self.quiet_api_var.set(self.cfg.get("quiet_api_mode") is True)
             self.strict_street_var.set(bool(self.cfg.get("strict_street_match", False)))
             self.strict_house_var.set(bool(self.cfg.get("strict_house_match", True)))
             self.include_unnumbered_var.set(bool(self.cfg.get("include_unnumbered_house_objects", False)))
@@ -10796,6 +10925,9 @@ class App(tk.Tk):
         mode = str(cfg.get("parser_mode") or "oss")
         cad_path = str(cfg.get("cadastral_queue_file_path") or "").strip()
 
+        if cfg.get("quiet_api_mode") and not quiet_api_enabled(cfg):
+            messagebox.showwarning(APP_TITLE, "Тихий режим пока доступен только для нумерованных помещений ОСС/Burmistr и режима «Кадастровые номера». Для других задач или поиска без номеров снимите флажок тихого режима.")
+            return False
         if mode == "cad_queue":
             if not cad_path:
                 messagebox.showwarning(APP_TITLE, "Для режима «Реестр по списку кадастровых номеров» сначала выберите Excel/TXT со списком КН.")
@@ -10855,6 +10987,7 @@ class App(tk.Tk):
         cfg = self.cfg.copy()
         cfg["search_numbered_units"] = bool(getattr(self, "search_numbered_var", tk.BooleanVar(value=True)).get())
         cfg["try_address_variants"] = bool(getattr(self, "try_variants_var", tk.BooleanVar(value=False)).get())
+        cfg["quiet_api_mode"] = bool(getattr(self, "quiet_api_var", tk.BooleanVar(value=False)).get())
         cfg["address_variants_default_off_applied"] = True
         cfg["strict_street_match"] = bool(getattr(self, "strict_street_var", tk.BooleanVar(value=False)).get())
         cfg["strict_house_match"] = bool(getattr(self, "strict_house_var", tk.BooleanVar(value=True)).get())
@@ -10908,6 +11041,8 @@ class App(tk.Tk):
             slug = filename_slug(f"cad_queue_{source}") or "cad_queue"
             return self.base_dir / "state" / f"progress_{slug}.json"
         mode_prefix = mode if mode in {"oss", "full", "cadastral"} else "oss"
+        if quiet_api_enabled(cfg):
+            mode_prefix += "_quiet"
         slug = filename_slug(f"{mode_prefix}_{house}_kv_{start_flat}-{end_flat}") or f"progress_{mode_prefix}"
         return self.base_dir / "state" / f"progress_{slug}.json"
 
