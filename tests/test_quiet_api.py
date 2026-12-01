@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from openpyxl import Workbook, load_workbook
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +61,7 @@ def worker_shell():
     w.detect_rate_limit = lambda: False
     w.is_login_page = lambda: False
     w.controlled_sleep = Mock(return_value=True)
+    w.wait_manual_continue = Mock(side_effect=app.StopRequested("Synthetic manual stop"))
     w._quiet_numbered_active = True
     return w
 
@@ -143,7 +144,7 @@ class TestQuietTransport(unittest.TestCase):
         self.assertEqual(w.page.evaluate.call_count, 1)
 
     def test_blocks_and_non_json_never_retry_or_fall_back(self):
-        for response in ({"status": 401}, {"status": 403},
+        for response in ({"status": 403},
                          {"status": 200, "invalid": True}, {"status": 0}, None):
             w = worker_shell()
             w.page = SimpleNamespace(evaluate=Mock(return_value=response))
@@ -153,7 +154,7 @@ class TestQuietTransport(unittest.TestCase):
         w = worker_shell()
         w.page = SimpleNamespace(evaluate=Mock())
         w.detect_captcha = lambda: True
-        with self.assertRaises(app.QuietApiError):
+        with self.assertRaises(app.StopRequested):
             w.quiet_request(app.QUIET_SEARCH_PATH, {})
         w.page.evaluate.assert_not_called()
 
@@ -403,6 +404,7 @@ class TestQuietInactiveEmptyCard(unittest.TestCase):
 
 
 
+
 class TestQuietLimitReporting(unittest.TestCase):
     def test_explicit_limit_retries_same_request_after_wait(self):
         for result in ({"status": 429}, {"status": 503, "limited": True}):
@@ -412,24 +414,26 @@ class TestQuietLimitReporting(unittest.TestCase):
             self.assertEqual(w.page.evaluate.call_count, 2)
             self.assertEqual(w.page.evaluate.call_args_list[0].args[1], w.page.evaluate.call_args_list[1].args[1])
             waits = [c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")]
-            self.assertEqual(waits, [900])
+            self.assertEqual(waits, [600])
             self.assertEqual(w.metrics["Лимитов Росреестра"], 1)
+            self.assertEqual(w.quiet_stats().automatic_retries, 1)
 
-    def test_retry_after_is_respected(self):
+    def test_retry_after_is_respected_even_above_one_hour(self):
         w = worker_shell()
         w.page = SimpleNamespace(evaluate=Mock(side_effect=[
-            {"status": 503, "limited": True, "retryAfter": 1200}, {"status": 200, "payload": []}]))
+            {"status": 503, "limited": True, "retryAfter": 7200}, {"status": 429, "retryAfter": 300},
+            {"status": 200, "payload": []}]))
         w.quiet_request(app.QUIET_CARD_PATH, {})
-        self.assertIn(1200, [c.args[0] for c in w.controlled_sleep.call_args_list])
+        self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")], [7200, 300])
 
-    def test_limit_retries_are_bounded(self):
+    def test_limit_has_no_queue_ending_retry_count(self):
         w = worker_shell()
-        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 503, "limited": True}))
-        with self.assertRaises(app.QuietApiRateLimit):
-            w.quiet_request(app.QUIET_CARD_PATH, {})
-        self.assertEqual(w.page.evaluate.call_count, 4)
-        self.assertEqual(w.metrics["Лимитов Росреестра"], 4)
-        self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")], [900, 1800, 3600])
+        w.cfg["rate_limit_retry_count"] = 0  # belongs to ordinary mode
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[{"status": 503, "limited": True}] * 6 + [{"status": 200, "payload": []}]))
+        self.assertEqual(w.quiet_request(app.QUIET_CARD_PATH, {}), [])
+        self.assertEqual(w.page.evaluate.call_count, 7)
+        self.assertEqual(w.metrics["Лимитов Росреестра"], 6)
+        self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")], [600] + [120] * 5)
 
     def test_stop_during_backoff_never_retries(self):
         w = worker_shell()
@@ -447,32 +451,103 @@ class TestQuietLimitReporting(unittest.TestCase):
         self.assertEqual(w.metrics["Временных ошибок API"], 1)
         self.assertIn(30, [c.args[0] for c in w.controlled_sleep.call_args_list])
 
-    def test_auth_failure_during_retry_does_not_send_another_request(self):
+    def test_transient_retries_remain_bounded(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 503, "limited": False}))
+        with self.assertRaises(app.QuietApiError):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        self.assertEqual(w.page.evaluate.call_count, 3)
+        self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list if c.kwargs.get("reason")], [30, 60])
+
+    def test_auth_failure_during_retry_requires_manual_action(self):
         w = worker_shell()
         w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429}))
         def sleep(*args, **kwargs):
             w.is_login_page = lambda: True
             return True
         w.controlled_sleep.side_effect = sleep
+        with self.assertRaises(app.StopRequested):
+            w.quiet_request(app.QUIET_CARD_PATH, {})
+        w.page.evaluate.assert_called_once()
+        w.wait_manual_continue.assert_called_once()
+
+    def test_401_resumes_only_after_explicit_manual_action(self):
+        w = worker_shell()
+        w.wait_manual_continue = Mock(return_value=True)
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=[{"status": 401}, {"status": 200, "payload": []}]))
+        self.assertEqual(w.quiet_request(app.QUIET_SEARCH_PATH, {}), [])
+        w.wait_manual_continue.assert_called_once()
+        self.assertEqual(w.page.evaluate.call_count, 2)
+        self.assertEqual(w.quiet_stats().automatic_retries, 0)
+
+    def test_403_does_not_retry_even_if_limit_field_present(self):
+        w = worker_shell()
+        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 403, "limited": True}))
         with self.assertRaises(app.QuietApiError):
             w.quiet_request(app.QUIET_CARD_PATH, {})
         w.page.evaluate.assert_called_once()
+        w.wait_manual_continue.assert_not_called()
 
-    def test_zero_configured_limit_retries_stops(self):
-        w = worker_shell()
-        w.cfg["rate_limit_retry_count"] = 0
-        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429}))
-        with self.assertRaises(app.QuietApiRateLimit):
-            w.quiet_request(app.QUIET_CARD_PATH, {})
-        w.page.evaluate.assert_called_once()
 
-    def test_long_server_retry_after_does_not_get_shortened(self):
+class TestQuietPacingAndStats(unittest.TestCase):
+    def test_presets_and_safe_custom(self):
+        for preset, interval in (("Быстро", 2), ("Обычно", 3), ("Медленно", 5)):
+            self.assertEqual(app.quiet_api_interval({"pause_preset": preset, "quiet_api_interval_seconds": 8}), interval)
+        self.assertEqual(app.quiet_api_interval({"pause_preset": "Пользовательский", "quiet_api_interval_seconds": 4.5}), 4.5)
+        for invalid in ("nan", "inf", "bad", None):
+            self.assertEqual(app.quiet_api_interval({"pause_preset": "Пользовательский", "quiet_api_interval_seconds": invalid}), 3)
+        self.assertEqual(app.quiet_api_interval({"pause_preset": "Пользовательский", "quiet_api_interval_seconds": 0}), 2)
+        self.assertEqual(app.quiet_limit_delay({"quiet_limit_initial_seconds": 0}, 1, None), 600)
+        self.assertEqual(app.quiet_limit_delay({"quiet_limit_repeat_seconds": 0}, 2, None), 120)
+        self.assertEqual(app.quiet_limit_delay({"quiet_limit_repeat_seconds": 240}, 2, 360), 360)
+
+    def test_pacing_starts_after_slow_response_and_credits_existing_pause(self):
         w = worker_shell()
-        w.page = SimpleNamespace(evaluate=Mock(return_value={"status": 429, "retryAfter": 7200}))
-        with self.assertRaises(app.QuietApiError):
+        w.cfg["pause_preset"] = "Обычно"
+        clock = [100.0]
+        def monotonic():
+            return clock[0]
+        def evaluate(*args):
+            clock[0] += 4.0
+            return {"status": 200, "payload": []}
+        def sleep(seconds, **kwargs):
+            clock[0] += seconds
+            return True
+        w.page = SimpleNamespace(evaluate=Mock(side_effect=evaluate))
+        w.controlled_sleep.side_effect = sleep
+        with patch.object(app.time, "monotonic", side_effect=monotonic):
+            w.quiet_request(app.QUIET_SEARCH_PATH, {})
+            self.assertEqual(w._quiet_last_response, 104)
+            clock[0] += 1
             w.quiet_request(app.QUIET_CARD_PATH, {})
-        w.page.evaluate.assert_called_once()
-        w.controlled_sleep.assert_not_called()
+            self.assertEqual(w._quiet_last_response, 111)
+            self.assertEqual([c.args[0] for c in w.controlled_sleep.call_args_list], [2])
+            clock[0] += 5
+            w.quiet_request(app.QUIET_SEARCH_PATH, {})
+            self.assertEqual(w.controlled_sleep.call_count, 1)
+            stats = w.quiet_stats()
+            self.assertEqual(stats.calls, {"GET": 2, "POST": 1})
+            self.assertEqual(stats.duration, {"GET": 8.0, "POST": 4.0})
+            self.assertEqual(stats.waits["pace"], 2)
+
+    def test_summary_separates_waits_and_counts(self):
+        with patch.object(app.time, "monotonic", return_value=100):
+            stats = app.QuietApiStats()
+        stats.queue_started = 110
+        stats.queue_finished = 810
+        stats.record_request(app.QUIET_SEARCH_PATH, 1, ok=True, auto_retry=False)
+        stats.record_request(app.QUIET_CARD_PATH, 2, ok=False, auto_retry=False)
+        stats.record_request(app.QUIET_CARD_PATH, 4, ok=True, auto_retry=True)
+        stats.waits.update(pace=3, unit=5, limit=600, transient=30, manual=20)
+        result = stats.summary(1, now=820)
+        self.assertEqual(result["Попыток API всего"], 3)
+        self.assertEqual(result["Успешных ответов API"], 2)
+        self.assertEqual(result["Автоматических повторных запросов API"], 1)
+        self.assertEqual(result["Средняя длительность вызова POST, сек"], 3)
+        self.assertEqual(result["Программные паузы скорости всего, сек"], 8)
+        self.assertEqual(result["Время очереди без учтённых ожиданий, сек"], 42)
+        self.assertEqual(result["Длительность запуска всего, сек"], 720)
+        self.assertEqual(result["Среднее время на завершённый номер (с ожиданиями), сек"], 700)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import random
@@ -228,6 +229,9 @@ DEFAULT_CONFIG = {
     "search_numbered_units": True,
     "try_address_variants": False,
     "quiet_api_mode": False,
+    "quiet_api_interval_seconds": 3,
+    "quiet_limit_initial_seconds": 600,
+    "quiet_limit_repeat_seconds": 120,
     "strict_street_match": False,
     "strict_house_match": True,
     "include_unnumbered_house_objects": False,
@@ -2364,6 +2368,100 @@ QUIET_ORIGIN = "https://lk.rosreestr.ru"
 QUIET_SEARCH_PATH = "/account-back/address/search"
 QUIET_CARD_PATH = "/account-back/on"
 QUIET_MIN_INTERVAL_SECONDS = 2.0
+QUIET_API_PRESETS = {"Быстро": 2.0, "Обычно": 3.0, "Медленно": 5.0}
+QUIET_LIMIT_INITIAL_MIN = 600.0
+QUIET_LIMIT_REPEAT_MIN = 120.0
+
+
+def quiet_seconds(value: Any, default: float, minimum: float) -> float:
+    try:
+        seconds = float(value)
+        if not math.isfinite(seconds):
+            return default
+        return max(minimum, seconds)
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def quiet_api_interval(cfg: dict[str, Any]) -> float:
+    preset = str(cfg.get("pause_preset") or "Обычно")
+    if preset in QUIET_API_PRESETS:
+        return QUIET_API_PRESETS[preset]
+    return quiet_seconds(cfg.get("quiet_api_interval_seconds"), 3.0, QUIET_MIN_INTERVAL_SECONDS)
+
+
+def quiet_limit_delay(cfg: dict[str, Any], hits: int, retry_after: int | None) -> float:
+    if hits == 1:
+        delay = quiet_seconds(cfg.get("quiet_limit_initial_seconds"), 600.0, QUIET_LIMIT_INITIAL_MIN)
+    else:
+        delay = quiet_seconds(cfg.get("quiet_limit_repeat_seconds"), 120.0, QUIET_LIMIT_REPEAT_MIN)
+    return max(delay, retry_after or 0)
+
+
+class QuietApiStats:
+    """Per-run aggregates only; never retain raw requests, identifiers or headers."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.queue_started: float | None = None
+        self.queue_finished: float | None = None
+        self.calls = {"GET": 0, "POST": 0}
+        self.ok = {"GET": 0, "POST": 0}
+        self.duration = {"GET": 0.0, "POST": 0.0}
+        self.minimum: float | None = None
+        self.maximum = 0.0
+        self.automatic_retries = 0
+        self.waits = {"pace": 0.0, "unit": 0.0, "limit": 0.0, "transient": 0.0, "manual": 0.0}
+
+    def record_request(self, path: str, duration: float, *, ok: bool, auto_retry: bool) -> None:
+        method = "GET" if path == QUIET_SEARCH_PATH else "POST"
+        duration = max(0.0, duration)
+        self.calls[method] += 1
+        self.ok[method] += int(ok)
+        self.duration[method] += duration
+        self.minimum = duration if self.minimum is None else min(self.minimum, duration)
+        self.maximum = max(self.maximum, duration)
+        self.automatic_retries += int(auto_retry)
+
+    def summary(self, completed: int, now: float | None = None) -> dict[str, Any]:
+        now = time.monotonic() if now is None else now
+        start = self.queue_started if self.queue_started is not None else self.started
+        end = self.queue_finished if self.queue_finished is not None else now
+        queue_time = max(0.0, end - start)
+        elapsed = max(0.0, now - self.started)
+        total = sum(self.calls.values())
+        request_time = sum(self.duration.values())
+        programmed = self.waits["pace"] + self.waits["unit"]
+        recovery = self.waits["limit"] + self.waits["transient"]
+        active = max(0.0, queue_time - programmed - recovery - self.waits["manual"])
+        avg = lambda v, n: round(v / n, 2) if n else 0
+        return {
+            "=== Производительность API (текущий запуск) ===": "",
+            "Попыток API всего": total,
+            "Попыток GET (поиск)": self.calls["GET"],
+            "Попыток POST (карточки)": self.calls["POST"],
+            "Успешных ответов API": sum(self.ok.values()),
+            "Автоматических повторных запросов API": self.automatic_retries,
+            "Средняя длительность вызова GET, сек": avg(self.duration["GET"], self.calls["GET"]),
+            "Средняя длительность вызова POST, сек": avg(self.duration["POST"], self.calls["POST"]),
+            "Средняя длительность вызова API, сек": avg(request_time, total),
+            "Мин. длительность вызова API, сек": round(self.minimum or 0, 2),
+            "Макс. длительность вызова API, сек": round(self.maximum, 2),
+            "Суммарная длительность вызовов API, сек": round(request_time, 2),
+            "Запросов в минуту очереди (с ожиданиями)": avg(total * 60, queue_time),
+            "Запросов в минуту без ожиданий восстановления": avg(total * 60, max(0, queue_time - recovery - self.waits["manual"])),
+            "Паузы между API-запросами, сек": round(self.waits["pace"], 2),
+            "Паузы между номерами, сек": round(self.waits["unit"], 2),
+            "Программные паузы скорости всего, сек": round(programmed, 2),
+            "Ожидание снятия лимитов, сек": round(self.waits["limit"], 2),
+            "Ожидание после временных ошибок, сек": round(self.waits["transient"], 2),
+            "Ожидание ручного действия, сек": round(self.waits["manual"], 2),
+            "Время очереди без учтённых ожиданий, сек": round(active, 2),
+            "Время очереди всего, сек": round(queue_time, 2),
+            "Среднее время на завершённый номер (с ожиданиями), сек": avg(queue_time, completed),
+            "Длительность запуска всего, сек": round(elapsed, 2),
+        }
+
 API_SHARE_MARKER = "Источник: Росреестр API (part)"
 API_TYPE_SHARE_MARKER = "Источник: вид права Росреестра API"
 API_UNKNOWN_SHARE_MARKER = "Источник: Росреестр API; доля не установлена"
@@ -2390,6 +2488,10 @@ QUIET_OWNERSHIP_FORMS = {
 
 class QuietApiError(RuntimeError):
     """Stop the experimental task without retrying, marking done or bypassing restrictions."""
+
+
+class QuietApiManualAction(QuietApiError):
+    """Visible login/CAPTCHA or expired session requires explicit user action."""
 
 
 class QuietApiTemporaryError(QuietApiError):
@@ -5701,6 +5803,7 @@ class ParserWorker(threading.Thread):
             export_format = "burmistr"
         self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format)
         self.run_started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        self._quiet_stats = QuietApiStats() if quiet_api_enabled(self.cfg) else None
         self.metrics = {
             "Заданий всего": 0,
             "Участков в диапазоне": 0,
@@ -5773,9 +5876,13 @@ class ParserWorker(threading.Thread):
 
         self.open_service_page()
         self._quiet_numbered_active = False
-        self._quiet_last_request = None
+        # Preserve the last completed request time across tasks in this worker.
+        if not hasattr(self, "_quiet_last_response"):
+            self._quiet_last_response = None
         if quiet_api_enabled(self.cfg):
             self.log("Тихий режим (экспериментальный): авторизованный браузер остаётся открытым, поиск выполняется последовательными запросами API.")
+            self.log(f"  Пресет: {self.cfg.get('pause_preset') or 'Обычно'}; интервал после ответа API: {quiet_api_interval(self.cfg):g} сек. Паузы между номерами не складываются с этим интервалом.")
+            self.log(f"  Лимит: первое ожидание {quiet_limit_delay(self.cfg, 1, None):g} сек., дальнейшее {quiet_limit_delay(self.cfg, 2, None):g} сек.; учитывается Retry-After.")
         elif self.cfg.get("quiet_api_mode") and self.parser_mode() != "snt":
             self.log("Тихий режим недоступен для этой комбинации настроек; используется обычный режим.")
 
@@ -5815,6 +5922,7 @@ class ParserWorker(threading.Thread):
         quiet_interrupted = False
         quiet_mode = quiet_api_enabled(self.cfg)
         if quiet_mode:
+            self.quiet_stats().queue_started = time.monotonic()
             self.metrics["Номеров в очереди API"] = len(unit_queue)
             self.metrics["Обработано номеров API за запуск"] = 0
             self.metrics["Пропущено по прогрессу API"] = 0
@@ -5889,7 +5997,15 @@ class ParserWorker(threading.Thread):
                             self.mark_unit_done(str(flat))
                         if self.excel and self.cfg.get("save_after_each_flat", True):
                             self.excel.save()
-                    self.human_delay()
+                    if quiet_mode:
+                        if idx < len(unit_queue) and not self.stop_event.is_set():
+                            lo = max(0.0, float(self.cfg.get("pause_min_seconds", 3) or 0))
+                            hi = max(lo, float(self.cfg.get("pause_max_seconds", 7) or lo))
+                            if not self.quiet_wait(random.uniform(lo, hi), "unit"):
+                                quiet_interrupted = True
+                                break
+                    else:
+                        self.human_delay()
         else:
             if search_numbered:
                 self.log("Очередь квартир/помещений пустая. Этап квартир пропущен.")
@@ -5909,6 +6025,7 @@ class ParserWorker(threading.Thread):
 
         self._quiet_task_interrupted = quiet_api_enabled(self.cfg) and (quiet_interrupted or self.stop_event.is_set())
         if quiet_api_enabled(self.cfg):
+            self.quiet_stats().queue_finished = time.monotonic()
             self.metrics["Статус очереди API"] = "Прервана" if self._quiet_task_interrupted else "Завершена"
             self.log(f"Очередь API: всего {len(unit_queue)}, обработано за запуск {self.metrics['Обработано номеров API за запуск']}, пропущено по прогрессу {self.metrics['Пропущено по прогрессу API']}, осталось {self.metrics['Осталось номеров API']}.")
         if self.excel:
@@ -5984,6 +6101,13 @@ class ParserWorker(threading.Thread):
             if self.parser_mode() in {"oss", "cad_queue"}:
                 summary["Формат выгрузки ОСС"] = OSS_EXPORT_FORMAT_LABELS.get(str(self.cfg.get("oss_export_format") or "burmistr"), str(self.cfg.get("oss_export_format") or "burmistr"))
             summary.update(self.metrics)
+            if quiet_api_enabled(self.cfg):
+                summary.update({
+                    "API: интервал после ответа (текущая настройка), сек": quiet_api_interval(self.cfg),
+                    "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
+                    "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
+                })
+                summary.update(self.quiet_stats().summary(int(self.metrics.get("Обработано номеров API за запуск", 0))))
         self.excel.write_summary(summary)
 
     def detect_captcha(self) -> bool:
@@ -7164,50 +7288,67 @@ class ParserWorker(threading.Thread):
                 attempt += 1
 
 
+    def quiet_stats(self) -> QuietApiStats:
+        stats = getattr(self, "_quiet_stats", None)
+        if stats is None:
+            stats = self._quiet_stats = QuietApiStats()
+        return stats
+
+    def quiet_wait(self, seconds: float, category: str, *, reason: str = "") -> bool:
+        start = time.monotonic()
+        try:
+            return self.controlled_sleep(seconds, log_every=30, reason=reason)
+        finally:
+            self.quiet_stats().waits[category] += max(0.0, time.monotonic() - start)
+
     def quiet_request(self, path: str, params: dict[str, Any]) -> Any:
-        """Retry only this read-only request, not the apartment or previous cards."""
+        """Wait on temporary limits; retry only the same read-only request."""
         if path not in {QUIET_SEARCH_PATH, QUIET_CARD_PATH}:
             raise QuietApiError("API: неизвестный маршрут.")
-        # Existing settings are respected within conservative bounds in API mode.
-        limit_retries = max(0, min(3, int(self.cfg.get("rate_limit_retry_count", 12))))
         transient_retries = max(0, min(2, int(self.cfg.get("retry_count", 3)) - 1))
         limit_hits = transient_hits = 0
-        # A combined bound prevents alternating errors from extending the loop indefinitely.
-        for _ in range(1 + limit_retries + transient_retries):
+        auto_retry = False
+        while True:
             try:
-                payload = self._quiet_request_once(path, params)
+                payload = self._quiet_request_once(path, params, auto_retry=auto_retry)
                 if limit_hits or transient_hits:
                     self.log("  API: ответ получен, продолжаю текущий номер.")
                 return payload
+            except QuietApiManualAction as e:
+                started = time.monotonic()
+                try:
+                    if not self.wait_manual_continue(str(e)):
+                        raise StopRequested("Остановка во время ожидания входа/капчи")
+                finally:
+                    self.quiet_stats().waits["manual"] += max(0.0, time.monotonic() - started)
+                auto_retry = False  # explicit user action, not an automatic access retry
+                continue
             except QuietApiTemporaryError as e:
-                limited = isinstance(e, QuietApiRateLimit)
-                if limited:
+                if isinstance(e, QuietApiRateLimit):
                     limit_hits += 1
                     self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
-                    if limit_hits > limit_retries:
-                        raise QuietApiRateLimit("Росреестр продолжает ограничивать обращения. Повторы исчерпаны; сохранён прогресс.", e.retry_after) from None
-                    base = max(900, float(self.cfg.get("rate_limit_pause_seconds", 10) or 0))
-                    delay = max(base * (2 ** (limit_hits - 1)), e.retry_after or 0)
-                    attempt, total = limit_hits, limit_retries
+                    delay = quiet_limit_delay(self.cfg, limit_hits, e.retry_after)
                     reason = "Ожидание снятия лимита Росреестра"
+                    category = "limit"
+                    # The service asks to try later. Do not send requests while waiting.
+                    # There is no queue-ending count for explicit temporary limits.
+                    attempt = f"повтор {limit_hits}"
                 else:
                     transient_hits += 1
                     self.metrics["Временных ошибок API"] = self.metrics.get("Временных ошибок API", 0) + 1
                     if transient_hits > transient_retries:
                         raise QuietApiError("API временно недоступно; повторы исчерпаны. Сохранён прогресс.") from None
-                    base = max(30, float(self.cfg.get("retry_delay_seconds", 5) or 0))
+                    base = quiet_seconds(self.cfg.get("retry_delay_seconds"), 30.0, 30.0)
                     delay = max(base * (2 ** (transient_hits - 1)), e.retry_after or 0)
-                    attempt, total = transient_hits, transient_retries
                     reason = "Ожидание восстановления API"
-                if delay > 3600:
-                    raise QuietApiError(f"{reason}: требуется пауза более часа. Продолжите вручную не раньше указанного сервером срока ({int(delay)} сек.).") from None
-                self.log(f"  {e} {reason}: {int(delay)} сек.; повтор {attempt}/{total}.")
-                if not self.controlled_sleep(delay, log_every=30, reason=reason):
+                    category = "transient"
+                    attempt = f"повтор {transient_hits}/{transient_retries}"
+                self.log(f"  {e} {reason}: {int(delay)} сек.; {attempt}.")
+                if not self.quiet_wait(delay, category, reason=reason):
                     raise StopRequested("Остановка во время ожидания API") from None
-                # No requests during the wait; recheck authorization and CAPTCHA before any retry.
-        raise QuietApiError("API: исчерпаны допустимые повторы.")
+                auto_retry = True
 
-    def _quiet_request_once(self, path: str, params: dict[str, Any]) -> Any:
+    def _quiet_request_once(self, path: str, params: dict[str, Any], *, auto_retry: bool = False) -> Any:
         """Same-origin sequential read-only calls inside the existing manually authorized page."""
         if path not in {QUIET_SEARCH_PATH, QUIET_CARD_PATH}:
             raise QuietApiError("API: неизвестный маршрут.")
@@ -7215,18 +7356,20 @@ class ParserWorker(threading.Thread):
             raise StopRequested("Остановка до API-запроса")
         if self.page is None:
             raise QuietApiError("Браузер закрыт.")
-        if self.detect_captcha() or self.is_login_page():
-            raise QuietApiError("В браузере требуется авторизация или капча.")
-        if self.detect_rate_limit():
-            raise QuietApiRateLimit("В браузере обнаружен лимит обращений.")
-        previous = getattr(self, "_quiet_last_request", None)
+        previous = getattr(self, "_quiet_last_response", None)
         if previous is not None:
-            remaining = QUIET_MIN_INTERVAL_SECONDS - (time.monotonic() - previous)
-            if remaining > 0 and not self.controlled_sleep(remaining):
+            # Account for any intervening processing and between-unit pause.
+            remaining = quiet_api_interval(self.cfg) - (time.monotonic() - previous)
+            if remaining > 0 and not self.quiet_wait(remaining, "pace"):
                 raise StopRequested("Остановка перед следующим API-запросом")
         if not self.wait_control():
             raise StopRequested("Остановка перед API-запросом")
-        self._quiet_last_request = time.monotonic()
+        if self.detect_captcha() or self.is_login_page():
+            raise QuietApiManualAction("В браузере требуется ручная авторизация или ввод капчи.")
+        if self.detect_rate_limit():
+            raise QuietApiRateLimit("В браузере обнаружен лимит обращений.")
+        started = time.monotonic()
+        result = None
         try:
             result = self.page.evaluate(
                 """
@@ -7281,18 +7424,23 @@ class ParserWorker(threading.Thread):
             )
         except Exception:
             raise QuietApiError("API-запрос не завершён: браузер или сеть недоступны.") from None
+        finally:
+            finished = time.monotonic()
+            self._quiet_last_response = finished
+            ok = isinstance(result, dict) and result.get("status") == 200 and not result.get("invalid") and "payload" in result
+            self.quiet_stats().record_request(path, finished - started, ok=ok, auto_retry=auto_retry)
         if not self.wait_control():
             raise StopRequested("Остановка после API-запроса")
-        if self.detect_captcha() or self.is_login_page():
-            raise QuietApiError("В браузере требуется ручная авторизация или ввод капчи.")
         if not isinstance(result, dict) or type(result.get("status")) is not int:
             raise QuietApiError("API: неизвестный ответ транспорта.")
         status = result["status"]
         retry_after = quiet_retry_after(result.get("retryAfter"))
         if status == 429 or (status == 503 and result.get("limited") is True):
             raise QuietApiRateLimit(f"Росреестр ограничил обращения (HTTP {status}).", retry_after)
-        if status in {401, 403}:
-            raise QuietApiError(f"API: HTTP {status}, требуется ручная проверка доступа.")
+        if status == 403:
+            raise QuietApiError("API: HTTP 403, требуется ручная проверка доступа.")
+        if status == 401 or self.detect_captcha() or self.is_login_page():
+            raise QuietApiManualAction("Сессия истекла или требуется ручное действие. Восстановите доступ в открытом браузере.")
         if self.detect_rate_limit():
             raise QuietApiRateLimit("В браузере обнаружен лимит обращений.", retry_after)
         if status in {500, 502, 503, 504} or (status == 0 and result.get("timeout") is True):
@@ -8754,6 +8902,8 @@ class App(tk.Tk):
     def _initial_pause_preset_from_cfg(self) -> str:
         """Начальный пресет для UI: если значения совпадают с пресетом, показываем понятное имя."""
         preset = self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно"))
+        if self.cfg.get("quiet_api_mode") and preset == "Пользовательский":
+            return preset
         try:
             lo = float(self.cfg.get("pause_min_seconds", 3))
             hi = float(self.cfg.get("pause_max_seconds", 7))
@@ -8792,6 +8942,8 @@ class App(tk.Tk):
         return ""
 
     def _refresh_speed_preset_from_values(self, preset_var: tk.StringVar, var_map: dict[str, tk.StringVar]) -> None:
+        if "quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get() and preset_var.get() == "Пользовательский":
+            return
         name = self._preset_name_from_var_values(var_map)
         if name:
             self._updating_speed_fields = True
@@ -8802,6 +8954,8 @@ class App(tk.Tk):
 
     def _mark_custom_speed_preset(self, preset_var: tk.StringVar, var_map: dict[str, tk.StringVar]) -> None:
         if getattr(self, "_updating_speed_fields", False) or getattr(self, "_speed_controls_initializing", False):
+            return
+        if "quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get() and preset_var.get() == "Пользовательский":
             return
         name = self._preset_name_from_var_values(var_map)
         if name:
@@ -9123,6 +9277,21 @@ class App(tk.Tk):
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
             self.bind_editable_widget(opt_entry)
+        api_speed = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
+        api_speed.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(api_speed, text="Интервал после ответа: Быстро 2 / Обычно 3 / Медленно 5 сек.").grid(row=0, column=0, columnspan=2, sticky="w")
+        for idx, (label, key) in enumerate([
+            ("Интервал API, сек (только Пользовательский; от 2)", "quiet_api_interval_seconds"),
+            ("Первое ожидание лимита, сек (от 600)", "quiet_limit_initial_seconds"),
+            ("Последующие ожидания лимита, сек (от 120)", "quiet_limit_repeat_seconds"),
+        ], start=1):
+            ttk.Label(api_speed, text=label).grid(row=idx, column=0, sticky="w", padx=(0, 8), pady=2)
+            var = tk.StringVar(value=str(self.cfg.get(key, DEFAULT_CONFIG[key])))
+            self.vars[key] = var
+            entry = ttk.Entry(api_speed, textvariable=var, width=8)
+            entry.grid(row=idx, column=1, sticky="w", pady=2)
+            self.bind_editable_widget(entry)
+        ttk.Label(api_speed, text="При временном лимите очередь ожидает; число повторов не ограничено. Retry-After учитывается.").grid(row=4, column=0, columnspan=2, sticky="w")
         self._bind_speed_controls(self.pause_preset_var, self.vars)
         self._refresh_oss_mode_ui()
 
@@ -11034,6 +11203,8 @@ class App(tk.Tk):
             # Legacy profiles stored the former on-by-default value.
             # A profile saved after the migration retains the user's explicit choice.
             self.cfg.update(migrate_legacy_address_variants(cfg))
+            for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
+                self.cfg[key] = cfg.get(key, DEFAULT_CONFIG[key])
             for key, var in self.vars.items():
                 if key in self.cfg:
                     var.set(str(self.cfg.get(key, "")))
@@ -11276,7 +11447,7 @@ class App(tk.Tk):
                     value = int(value)
                 except Exception:
                     value = DEFAULT_CONFIG.get(key)
-            if key in {"pause_min_seconds", "pause_max_seconds", "retry_delay_seconds", "rate_limit_pause_seconds"}:
+            if key in {"pause_min_seconds", "pause_max_seconds", "retry_delay_seconds", "rate_limit_pause_seconds", "quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"}:
                 try:
                     value = float(value)
                 except Exception:
@@ -11290,6 +11461,13 @@ class App(tk.Tk):
                 self.vars["pause_min_seconds"].set(str(cfg["pause_min_seconds"]))
             if "pause_max_seconds" in self.vars:
                 self.vars["pause_max_seconds"].set(str(cfg["pause_max_seconds"]))
+        if cfg.get("quiet_api_mode"):
+            for key, default, minimum in (
+                ("quiet_api_interval_seconds", 3.0, QUIET_MIN_INTERVAL_SECONDS),
+                ("quiet_limit_initial_seconds", 600.0, QUIET_LIMIT_INITIAL_MIN),
+                ("quiet_limit_repeat_seconds", 120.0, QUIET_LIMIT_REPEAT_MIN),
+            ):
+                cfg[key] = quiet_seconds(cfg.get(key), default, minimum)
         return cfg
 
     def current_progress_path(self) -> Path:
@@ -11407,6 +11585,7 @@ class App(tk.Tk):
             safe_keys = {
                 "pause_preset", "pause_min_seconds", "pause_max_seconds",
                 "retry_count", "retry_delay_seconds", "rate_limit_pause_seconds", "rate_limit_retry_count",
+                "quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds",
                 "try_address_variants", "strict_street_match", "strict_house_match",
                 "snt_try_address_variants", "snt_include_actual", "snt_include_redeemed", "snt_write_buildings", "snt_write_not_found",
                 "skip_done_cadastrals",
