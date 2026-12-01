@@ -681,6 +681,128 @@ class TestOssTransportSelector(unittest.TestCase):
         ui.quiet_api_var.set.assert_not_called()
         self.assertTrue(ui.cfg["quiet_api_mode"])
 
+class TestQuietSnt(unittest.TestCase):
+    CITY = "Тестоград"
+    NAME = "Макетное"
+    PLOT = "8"
+    ADDRESS = "г. Тестоград, СНТ Макетное, участок 8"
+
+    def candidate(self, cad=C1, actual=True, kind="PARCEL"):
+        return {"cad": cad, "actual": actual, "api_type": kind}
+
+    def payload(self, cad=C1, status="1", kind="002001001000"):
+        return {"count": 1, "elements": [{
+            "cadNumber": cad, "status": status, "objType": kind,
+            "address": {"readableAddress": self.ADDRESS}, "area": "600",
+            "landCategory": "003002000000", "permittedUseByDoc": "Для сада",
+            "cadCost": "123456.78", "cadCostDeterminationDate": 1577836800000,
+            "cadCostRegistrationDate": 1577836800000, "rights": [right("1/1", kind="Собственность")] if status == "1" else [],
+            "purpose": "204005000000" if kind != "002001001000" else None,
+            "floor": "2", "oksWallMaterial": "Дерево", "oksYearBuild": "2000",
+        }]}
+
+    def parse(self, payload, candidate):
+        return app.quiet_snt_card(payload, candidate, self.PLOT, city=self.CITY, name=self.NAME, quarters=[])
+
+    def test_independent_modes_and_pacing(self):
+        self.assertFalse(app.quiet_api_enabled({"parser_mode": "snt", "quiet_api_mode": True}))
+        self.assertTrue(app.quiet_api_enabled({"parser_mode": "snt", "snt_quiet_api_mode": True, "include_unnumbered_house_objects": True}))
+        self.assertFalse(app.quiet_api_enabled({"parser_mode": "oss", "snt_quiet_api_mode": True}))
+        cfg = {"parser_mode": "snt", "pause_preset": "Пользовательский", "snt_quiet_api_interval_seconds": 7, "quiet_api_interval_seconds": 3, "snt_quiet_limit_initial_seconds": 800}
+        self.assertEqual(app.quiet_api_interval(cfg), 7)
+        self.assertEqual(app.quiet_limit_delay(cfg, 1, None), 800)
+
+    def test_active_redeemed_and_building(self):
+        active = self.parse(self.payload(), self.candidate())
+        self.assertEqual(active.status, "Актуально")
+        self.assertEqual(active.snt_api_fields["vri"], "Для сада")
+        self.assertEqual(active.snt_api_fields["category"], "Земли населенных пунктов")
+        self.assertEqual(active.snt_api_fields["cost_date"], "01.01.2020")
+        inactive = self.parse(self.payload(status="0"), self.candidate(actual=False))
+        self.assertEqual(inactive.status, "Погашено")
+        self.assertEqual(inactive.rights, [])
+        building = self.parse(self.payload(kind="002001002000"), self.candidate(kind="OKS"))
+        self.assertEqual(building.purpose, "Садовый дом")
+        self.assertEqual(building.snt_api_fields["floors"], "2")
+
+    def test_empty_inactive_card_never_silently_discarded(self):
+        with self.assertRaises(app.QuietApiError):
+            self.parse({"count": 0, "elements": []}, self.candidate(actual=False))
+
+    def test_status_address_type_and_cad_validation(self):
+        for key, value in [("status", "0"), ("address", {"readableAddress": "г. Тестоград, СНТ Макетное, участок 9"}), ("objType", "002001002000"), ("cadNumber", C2)]:
+            data = self.payload()
+            data["elements"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(app.QuietApiError):
+                self.parse(data, self.candidate())
+
+    def test_structured_excel_and_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "synthetic_snt.xlsx"
+            x = app.ExcelOutput(ROOT / "template_snt.xlsx", out, Mock(), export_format="snt")
+            x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+            x.append_snt_land(self.parse(self.payload(), self.candidate()), self.PLOT)
+            x.append_snt_building(self.parse(self.payload(C2, kind="002001002000"), self.candidate(C2, kind="OKS")), self.PLOT)
+            x.save()
+            self.assertTrue(app.snt_workbook_matches_transport(out, True))
+            self.assertFalse(app.snt_workbook_matches_transport(out, False))
+            wb = load_workbook(out)
+            self.assertEqual(wb["Земельные участки"].cell(2, 8).value, "Для сада")
+            self.assertEqual(wb["Здания"].cell(2, 9).value, "2")
+            wb.close()
+
+    def test_progress_and_preference_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {"snt_city": self.CITY, "snt_name": self.NAME, "parser_mode": "snt"}
+            self.assertNotEqual(app.snt_progress_path(root, cfg, 1, 10), app.snt_progress_path(root, dict(cfg, snt_quiet_api_mode=True), 1, 10))
+            path = root / "config.json"
+            app.persist_oss_transport(path, True)
+            app.persist_oss_transport(path, True, snt=True)
+            app.persist_oss_transport(path, False)
+            saved = app.load_config(path)
+            self.assertTrue(saved["snt_quiet_api_mode"])
+            self.assertFalse(saved["quiet_api_mode"])
+
+    def make_worker(self):
+        w = worker_shell()
+        w.cfg.update(parser_mode="snt", snt_quiet_api_mode=True, snt_city=self.CITY, snt_name=self.NAME, snt_try_address_variants=False)
+        w.excel = SimpleNamespace(append_search_result=Mock(), append_rejected=Mock(), append_disputed=Mock(),
+                                  append_snt_land=Mock(), append_snt_building=Mock(), append_snt_not_found=Mock(), remove_snt_not_found_rows=Mock())
+        return w
+
+    def test_two_statuses_and_building_preserved(self):
+        w = self.make_worker()
+        c3 = "00:00:000000:1003"
+        w.quiet_request = Mock(side_effect=[
+            [dict(search_item(C1, self.ADDRESS), type="PARCEL"), dict(search_item(C2, self.ADDRESS, False), type="PARCEL"), dict(search_item(c3, self.ADDRESS), type="OKS")],
+            self.payload(), self.payload(C2, status="0"), self.payload(c3, kind="002001002000")])
+        w.process_quiet_snt_plot(self.PLOT)
+        self.assertEqual(w.excel.append_snt_land.call_count, 2)
+        w.excel.append_snt_building.assert_called_once()
+        w.excel.append_snt_not_found.assert_not_called()
+
+    def test_second_card_failure_does_not_remove_existing_not_found_or_write_partial(self):
+        w = self.make_worker()
+        w.cfg["snt_recheck_not_found"] = True
+        w.quiet_request = Mock(side_effect=[
+            [dict(search_item(C1, self.ADDRESS), type="PARCEL"), dict(search_item(C2, self.ADDRESS, False), type="PARCEL")],
+            self.payload(), {"count": 0, "elements": []}])
+        with self.assertRaises(app.QuietApiError):
+            w.process_quiet_snt_plot(self.PLOT)
+        w.excel.append_snt_land.assert_not_called()
+        w.excel.remove_snt_not_found_rows.assert_not_called()
+        w.excel.append_snt_not_found.assert_not_called()
+
+    def test_filter_quarters_and_disabled_status(self):
+        w = self.make_worker()
+        w.cfg["snt_include_redeemed"] = False
+        w.quiet_request = Mock(side_effect=[[dict(search_item(C2, self.ADDRESS, False), type="PARCEL")], self.payload(C2, status="0")])
+        w.process_quiet_snt_plot(self.PLOT)
+        w.excel.append_snt_land.assert_not_called()
+        w.excel.append_snt_not_found.assert_called_once()
+
+
 
 if __name__ == "__main__":
     unittest.main()

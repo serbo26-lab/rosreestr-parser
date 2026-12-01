@@ -229,6 +229,10 @@ DEFAULT_CONFIG = {
     "search_numbered_units": True,
     "try_address_variants": False,
     "quiet_api_mode": False,
+    "snt_quiet_api_mode": False,
+    "snt_quiet_api_interval_seconds": 3,
+    "snt_quiet_limit_initial_seconds": 600,
+    "snt_quiet_limit_repeat_seconds": 120,
     "quiet_api_interval_seconds": 3,
     "quiet_limit_initial_seconds": 600,
     "quiet_limit_repeat_seconds": 120,
@@ -346,6 +350,7 @@ class ObjectInfo:
     rights: list[RightInfo]
     raw_text: str = ""
     from_quiet_api: bool = False
+    snt_api_fields: dict[str, str] | None = None
 
 
 
@@ -427,7 +432,7 @@ def save_config(config_path: Path, cfg: dict[str, Any]) -> None:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
-def persist_oss_transport(config_path: Path, quiet: bool) -> None:
+def persist_oss_transport(config_path: Path, quiet: bool, *, snt: bool = False) -> None:
     """Save only the transport preference; do not commit other unsaved UI fields."""
     cfg = {}
     if config_path.exists():
@@ -435,7 +440,7 @@ def persist_oss_transport(config_path: Path, quiet: bool) -> None:
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             raise ValueError("config.json не является JSON-объектом")
-    cfg["quiet_api_mode"] = bool(quiet)
+    cfg["snt_quiet_api_mode" if snt else "quiet_api_mode"] = bool(quiet)
     # Atomic replacement preserves the previous settings if the write fails.
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = config_path.with_name(config_path.name + ".transport.tmp")
@@ -2407,14 +2412,16 @@ def quiet_api_interval(cfg: dict[str, Any]) -> float:
     preset = str(cfg.get("pause_preset") or "Обычно")
     if preset in QUIET_API_PRESETS:
         return QUIET_API_PRESETS[preset]
-    return quiet_seconds(cfg.get("quiet_api_interval_seconds"), 3.0, QUIET_MIN_INTERVAL_SECONDS)
+    key = "snt_quiet_api_interval_seconds" if cfg.get("parser_mode") == "snt" else "quiet_api_interval_seconds"
+    return quiet_seconds(cfg.get(key), 3.0, QUIET_MIN_INTERVAL_SECONDS)
 
 
 def quiet_limit_delay(cfg: dict[str, Any], hits: int, retry_after: int | None) -> float:
+    prefix = "snt_" if cfg.get("parser_mode") == "snt" else ""
     if hits == 1:
-        delay = quiet_seconds(cfg.get("quiet_limit_initial_seconds"), 600.0, QUIET_LIMIT_INITIAL_MIN)
+        delay = quiet_seconds(cfg.get(prefix + "quiet_limit_initial_seconds"), 600.0, QUIET_LIMIT_INITIAL_MIN)
     else:
-        delay = quiet_seconds(cfg.get("quiet_limit_repeat_seconds"), 120.0, QUIET_LIMIT_REPEAT_MIN)
+        delay = quiet_seconds(cfg.get(prefix + "quiet_limit_repeat_seconds"), 120.0, QUIET_LIMIT_REPEAT_MIN)
     return max(delay, retry_after or 0)
 
 
@@ -2533,6 +2540,8 @@ def quiet_retry_after(value: Any) -> int | None:
 
 def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
     mode = str(cfg.get("parser_mode") or "oss")
+    if mode == "snt":
+        return cfg.get("snt_quiet_api_mode") is True
     return (
         cfg.get("quiet_api_mode") is True
         and mode in {"oss", "cadastral"}
@@ -2665,6 +2674,118 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
         floor=str(obj.get("levelFloor") or obj.get("floor") or ""),
         cadastral_cost=str(obj.get("cadCost") or ""), rights=rights, from_quiet_api=True,
     )
+
+
+QUIET_LAND_CATEGORIES = {
+    "003001000000": "Земли сельскохозяйственного назначения",
+    "003002000000": "Земли населенных пунктов",
+    "003003000000": "Земли промышленности, энергетики, транспорта, связи, радиовещания, телевидения, информатики, земли для обеспечения космической деятельности, земли обороны, безопасности и земли иного специального назначения",
+    "003004000000": "Земли особо охраняемых территорий и объектов",
+    "003005000000": "Земли лесного фонда",
+    "003006000000": "Земли водного фонда",
+    "003007000000": "Земли запаса",
+    "003008000000": "Категория не установлена",
+}
+QUIET_BUILDING_PURPOSES = {
+    "204001000000": "Нежилое", "204002000000": "Жилой дом",
+    "204003000000": "Многоквартирный дом", "204005000000": "Садовый дом",
+    "204006000000": "Гараж",
+}
+SNT_QUIET_WORKBOOK_MARKER = "rosreestr-parser:snt:quiet"
+
+
+def snt_workbook_matches_transport(path: Path, quiet: bool) -> bool:
+    """Legacy unmarked workbooks are visual. Never append across transports."""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True)
+    try:
+        if "Земельные участки" not in wb.sheetnames:
+            return False
+        return (wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) == quiet
+    finally:
+        wb.close()
+
+
+def snt_progress_path(base: Path, cfg: dict[str, Any], start: int, end: int) -> Path:
+    city = str(cfg.get("snt_city") or "").strip()
+    name = str(cfg.get("snt_name") or "").strip()
+    quarters = "_".join(parse_cadastral_quarters(cfg.get("snt_cadastral_quarters") or "")) or "all_quarters"
+    prefix = "snt_quiet" if cfg.get("snt_quiet_api_mode") is True else "snt"
+    slug = filename_slug(f"{prefix}_{city}_{name}_{quarters}_{start}-{end}") or prefix
+    return base / "state" / f"progress_{slug}.json"
+
+
+def quiet_snt_scalar(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if type(value) not in (str, int, float) or (type(value) is float and not math.isfinite(value)):
+        raise QuietApiError("API СНТ: неизвестный формат поля карточки.")
+    return str(value)
+
+
+def quiet_snt_label(value: Any, dictionary: dict[str, str]) -> str:
+    raw = quiet_snt_scalar(value)
+    return dictionary.get(raw, f"Код: {raw}" if raw.isdigit() else raw)
+
+
+def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: str,
+                   name: str, quarters: list[str]) -> ObjectInfo:
+    """Land and inactive cards are mandatory; a missing card is not not-found."""
+    if not isinstance(payload, dict) or type(payload.get("count")) is not int or payload["count"] != 1:
+        raise QuietApiError("API СНТ: карточка не получена полностью, участок не завершён.")
+    elements = payload.get("elements")
+    if not isinstance(elements, list) or len(elements) != 1 or not isinstance(elements[0], dict):
+        raise QuietApiError("API СНТ: неизвестная структура карточки.")
+    obj = elements[0]
+    if obj.get("cadNumber") != candidate.get("cad"):
+        raise QuietApiError("API СНТ: кадастровый номер карточки не совпал.")
+    status = obj.get("status")
+    if status not in ("0", "1") or type(candidate.get("actual")) is not bool or (status == "1") != candidate["actual"]:
+        raise QuietApiError("API СНТ: статус карточки не подтверждён.")
+    code = str(obj.get("objType") or "")
+    object_type = QUIET_OBJECT_TYPES.get(code)
+    if not object_type or (candidate.get("api_type") == "PARCEL") != (code == "002001001000"):
+        raise QuietApiError("API СНТ: вид объекта не совпадает с поисковой выдачей.")
+    address_data = obj.get("address")
+    address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
+    if not isinstance(address, str) or not address.strip():
+        raise QuietApiError("API СНТ: отсутствует читаемый адрес.")
+    ok, _reason = snt_candidate_match_reason(address, obj["cadNumber"], city=city, name=name, plot_no=plot, quarters=quarters)
+    if not ok:
+        raise QuietApiError("API СНТ: адрес карточки не совпал с заданием.")
+    rights_data = obj.get("rights")
+    if not isinstance(rights_data, list):
+        raise QuietApiError("API СНТ: не получен список прав.")
+    rights = []
+    for record in rights_data:
+        right = quiet_api_right(record)
+        if right is not None:
+            rights.append(right)
+    area = quiet_snt_scalar(obj.get("area"))
+    if area and burmistr_area_number(area) is None:
+        raise QuietApiError("API СНТ: некорректная площадь.")
+    fields = {
+        "category": quiet_snt_label(obj.get("landCategory"), QUIET_LAND_CATEGORIES),
+        "vri": quiet_snt_scalar(obj.get("permittedUseByDoc")),
+        "cost_date": quiet_api_date(obj.get("cadCostDeterminationDate")),
+        "cost_input_date": quiet_api_date(obj.get("cadCostRegistrationDate")),
+        "floors": quiet_snt_scalar(obj.get("floor")),
+        "walls": quiet_snt_label(obj.get("oksWallMaterial"), {}),
+        "build_year": quiet_snt_scalar(obj.get("oksYearBuild")),
+    }
+    # The free-text permitted use is what the UI displays. If absent, keep
+    # explicit codes rather than fabricate a dictionary label or adjacent value.
+    if not fields["vri"] and obj.get("permittedUse"):
+        codes = obj["permittedUse"]
+        if not isinstance(codes, list):
+            raise QuietApiError("API СНТ: неизвестный формат разрешённого использования.")
+        fields["vri"] = "; ".join(quiet_snt_label(v, {}) for v in codes)
+    purpose = quiet_snt_label(obj.get("purpose"), {**QUIET_ROOM_PURPOSES, **QUIET_BUILDING_PURPOSES})
+    return ObjectInfo(flat_no=plot, area=area or ".", cadastral_number=obj["cadNumber"],
+                      ownership_form="", address=address, object_type=object_type,
+                      status="Актуально" if status == "1" else "Погашено",
+                      purpose=purpose, floor=fields["floors"], cadastral_cost=quiet_snt_scalar(obj.get("cadCost")),
+                      rights=rights, from_quiet_api=True, snt_api_fields=fields)
 
 
 def quiet_share_warning(rows: list[RightInfo]) -> str:
@@ -5252,11 +5373,12 @@ class ExcelOutput:
         """Пишет здание/дом, найденный в СНТ, на отдельный лист итоговый файла."""
         ws = self.ensure_snt_building_sheet()
         raw = info.raw_text or ""
-        floors = card_field(raw, "Количество этажей") or ""
-        walls = card_field(raw, "Материал наружных стен") or ""
-        build_year = card_field(raw, "Год завершения", "строительства") or ""
-        cost_date = card_field(raw, "Дата определения") or ""
-        cost_input_date = card_field(raw, "Дата внесения") or ""
+        fields = info.snt_api_fields
+        floors = fields["floors"] if fields is not None else card_field(raw, "Количество этажей") or ""
+        walls = fields["walls"] if fields is not None else card_field(raw, "Материал наружных стен") or ""
+        build_year = fields["build_year"] if fields is not None else card_field(raw, "Год завершения", "строительства") or ""
+        cost_date = fields["cost_date"] if fields is not None else card_field(raw, "Дата определения") or ""
+        cost_input_date = fields["cost_input_date"] if fields is not None else card_field(raw, "Дата внесения") or ""
         rights = info.rights or [RightInfo(".", ".", "")]
         count = 0
         for right in rights:
@@ -5289,10 +5411,11 @@ class ExcelOutput:
         self.remove_snt_not_found_rows(plot_no)
         ws = self.ensure_snt_sheet()
         raw = info.raw_text or ""
-        category = card_field(raw, "Категория земель") or ""
-        vri = card_field(raw, "Вид разрешенного", "использования") or ""
-        cost_date = card_field(raw, "Дата определения") or ""
-        cost_input_date = card_field(raw, "Дата внесения") or ""
+        fields = info.snt_api_fields
+        category = fields["category"] if fields is not None else card_field(raw, "Категория земель") or ""
+        vri = fields["vri"] if fields is not None else card_field(raw, "Вид разрешенного", "использования") or ""
+        cost_date = fields["cost_date"] if fields is not None else card_field(raw, "Дата определения") or ""
+        cost_input_date = fields["cost_input_date"] if fields is not None else card_field(raw, "Дата внесения") or ""
         rights = info.rights or [RightInfo(".", ".", "")]
         count = 0
         for right in rights:
@@ -5618,11 +5741,7 @@ class ParserWorker(threading.Thread):
     def build_progress_path(self, base: Path, address_prefix: str, start_flat: int, end_flat: int) -> Path:
         mode = self.parser_mode()
         if mode == "snt":
-            city = str(self.cfg.get("snt_city") or "").strip()
-            name = str(self.cfg.get("snt_name") or "").strip()
-            quarters = "_".join(parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")) or "all_quarters"
-            slug = filename_slug(f"snt_{city}_{name}_{quarters}_{start_flat}-{end_flat}") or "snt"
-            return base / "state" / f"progress_{slug}.json"
+            return snt_progress_path(base, self.cfg, start_flat, end_flat)
 
         # Прогресс ОСС, полного режима, режима кадастровых номеров и очереди КН должен быть раздельным.
         # Иначе один режим может отметить квартиры обработанными, а другой режим пропустит их и сохранит пустой result.
@@ -5798,14 +5917,23 @@ class ParserWorker(threading.Thread):
             self.progress_state = {}
         append_existing = False
 
-        if resume_enabled and self.progress_state.get("output_path") and Path(str(self.progress_state.get("output_path"))).exists():
-            output_path = Path(str(self.progress_state.get("output_path")))
+        if self.is_snt_mode() and self.cfg.get("snt_recheck_not_found"):
+            if not output_path.is_file() or not snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
+                raise QuietApiError("СНТ: файл перепроверки не соответствует выбранному способу парсинга.")
+            append_existing = True
+            if str(self.progress_state.get("output_path") or "") != str(output_path):
+                self.progress_state = {}
+        elif resume_enabled and self.progress_state.get("output_path") and Path(str(self.progress_state.get("output_path"))).exists():
+            output_path = Path(str(self.progress_state.get("output_path"))) 
             append_existing = True
             self.log(f"Продолжение с места: использую прежний Excel: {output_path}")
         elif bool(self.cfg.get("auto_output_filename", True)):
             output_path = build_auto_output_path(output_path, address_prefix, start_flat, end_flat)
             self.log(f"Автоимя итогового файла: {output_path}")
 
+        if self.is_snt_mode() and not append_existing and not self.cfg.get("auto_output_filename", True) and self.cfg.get("snt_append_existing", True) and output_path.is_file():
+            if snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
+                append_existing = True
         if quiet_api_enabled(self.cfg) and not append_existing:
             output_path = unique_path(output_path.with_name(output_path.stem + "_quiet" + output_path.suffix))
             self.log(f"Тихий режим: отдельный файл результата: {output_path}")
@@ -5814,6 +5942,8 @@ class ParserWorker(threading.Thread):
             append_existing = True
             self.log(f"СНТ: дозапись в существующий Excel: {output_path}")
 
+        if self.is_snt_mode() and append_existing and not snt_workbook_matches_transport(output_path, quiet_api_enabled(self.cfg)):
+            raise QuietApiError("СНТ: выбран Excel другого способа парсинга. Выберите отдельный файл.")
         if self.parser_mode() == "snt":
             export_format = "snt"
         elif self.parser_mode() == "full":
@@ -5823,11 +5953,14 @@ class ParserWorker(threading.Thread):
         else:
             export_format = "burmistr"
         self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format)
+        if self.is_snt_mode():
+            self.excel.wb.properties.identifier = SNT_QUIET_WORKBOOK_MARKER if quiet_api_enabled(self.cfg) else None
         self.run_started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         self._quiet_stats = QuietApiStats() if quiet_api_enabled(self.cfg) else None
         self.metrics = {
             "Заданий всего": 0,
             "Участков в диапазоне": 0,
+            "Обработано участков СНТ за запуск": 0,
             "Пропущено как уже обработанные": 0,
             "Найдено помещений/квартир": 0,
             "Не найдено": 0,
@@ -5915,7 +6048,8 @@ class ParserWorker(threading.Thread):
                 except Exception as e:
                     self.log(f"Не удалось выполнить сводку СНТ: {e}")
                 self.excel.save()
-                self.log(f"Готово: {self.excel.output_path}")
+                prefix = "Частичный результат тихого режима" if self._quiet_task_interrupted else "Готово"
+                self.log(f"{prefix}: {self.excel.output_path}")
                 self.log(f"Лог-файл: {self.excel.log_path}") if self.excel.log_path else None
             return
 
@@ -6071,6 +6205,7 @@ class ParserWorker(threading.Thread):
                 "Дата/время начала": self.run_started_at,
                 "Дата/время окончания": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
                 "Режим парсинга": "Реестр земельных участков / СНТ",
+                "Способ получения данных": "Тихий API (экспериментальный)" if quiet_api_enabled(self.cfg) else "Обычный браузер",
                 "Город / населённый пункт": str(self.cfg.get("snt_city") or "").strip(),
                 "Название товарищества": str(self.cfg.get("snt_name") or "").strip(),
                 "Кадастровые кварталы": str(self.cfg.get("snt_cadastral_quarters") or "").strip(),
@@ -6088,7 +6223,8 @@ class ParserWorker(threading.Thread):
                 "=== Текущий запуск ===": "",
                 "Участков в диапазоне": self.metrics.get("Участков в диапазоне", self.metrics.get("Заданий всего", 0)),
                 "Пропущено как уже обработанные": self.metrics.get("Пропущено как уже обработанные", 0),
-                "Обработано в текущем запуске": max(0, int(self.metrics.get("Участков в диапазоне", self.metrics.get("Заданий всего", 0)) or 0) - int(self.metrics.get("Пропущено как уже обработанные", 0) or 0)),
+                "Обработано в текущем запуске": self.metrics.get("Обработано участков СНТ за запуск", 0),
+                "Осталось в очереди": max(0, self.metrics.get("Участков в диапазоне", 0) - self.metrics.get("Обработано участков СНТ за запуск", 0) - self.metrics.get("Пропущено как уже обработанные", 0)),
                 "Найдено актуальных/действующих участков за запуск": self.metrics.get("Найдено земельных участков СНТ", 0),
                 "Найдено погашенных участков за запуск": self.metrics.get("Погашенных", 0),
                 "Не найдено участков за запуск": self.metrics.get("Не найдено", 0),
@@ -6124,13 +6260,13 @@ class ParserWorker(threading.Thread):
             if self.parser_mode() in {"oss", "cad_queue"}:
                 summary["Формат выгрузки ОСС"] = OSS_EXPORT_FORMAT_LABELS.get(str(self.cfg.get("oss_export_format") or "burmistr"), str(self.cfg.get("oss_export_format") or "burmistr"))
             summary.update(self.metrics)
-            if quiet_api_enabled(self.cfg):
-                summary.update({
-                    "API: интервал после ответа (текущая настройка), сек": quiet_api_interval(self.cfg),
-                    "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
-                    "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
-                })
-                summary.update(self.quiet_stats().summary(int(self.metrics.get("Обработано номеров API за запуск", 0))))
+        if quiet_api_enabled(self.cfg):
+            summary.update({
+                "API: интервал после ответа (текущая настройка), сек": quiet_api_interval(self.cfg),
+                "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
+                "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
+            })
+            summary.update(self.quiet_stats().summary(int(self.metrics.get("Обработано участков СНТ за запуск" if self.is_snt_mode() else "Обработано номеров API за запуск", 0))))
         self.excel.write_summary(summary)
 
     def detect_captcha(self) -> bool:
@@ -6510,6 +6646,9 @@ class ParserWorker(threading.Thread):
             self.log("Очередь участков пустая.")
             return
 
+        if quiet_api_enabled(self.cfg):
+            self.process_quiet_snt_queue(unit_queue, city, name)
+            return
         self.seed_snt_progress_from_excel()
 
         for idx, plot in enumerate(unit_queue, start=1):
@@ -6528,10 +6667,144 @@ class ParserWorker(threading.Thread):
                 if self.excel:
                     self.excel.append_snt_not_found(str(plot), f"{city} {name} {plot}", "Ошибка при обработке, подробности в логе")
             if not self.stop_event.is_set():
+                self.metrics["Обработано участков СНТ за запуск"] = self.metrics.get("Обработано участков СНТ за запуск", 0) + 1
                 self.mark_unit_done(plot_key)
             if self.excel and self.cfg.get("save_after_each_flat", True):
                 self.excel.save()
             self.human_delay()
+
+    def seed_quiet_snt_cadastrals(self) -> None:
+        # A partial plot may have been saved before its progress checkpoint.
+        # Recover cadastral IDs only, never infer completed plots from rows.
+        if not self.cfg.get("resume_enabled", True):
+            return
+        for sheet in ("Земельные участки", "Здания"):
+            if sheet not in self.excel.wb.sheetnames:
+                continue
+            ws = self.excel.wb[sheet]
+            col = get_col_by_header(ws, 1, ["кадастровый номер"])
+            if col:
+                for r in range(2, ws.max_row + 1):
+                    cad = str(ws.cell(r, col).value or "").strip()
+                    if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", cad):
+                        self.processed_cadastrals.add(cad)
+
+    def process_quiet_snt_queue(self, unit_queue: list[str], city: str, name: str) -> None:
+        stats = self.quiet_stats()
+        stats.queue_started = time.monotonic()
+        self.metrics["Временных ошибок API"] = 0
+        self.metrics["Остановок тихого режима"] = 0
+        interrupted = False
+        self.seed_quiet_snt_cadastrals()
+        try:
+            for idx, plot in enumerate(unit_queue, start=1):
+                if not self.wait_control():
+                    interrupted = True
+                    break
+                key = (normalize_plot_number(plot) or str(plot)).upper()
+                if self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_units", True) and key in self.done_units:
+                    self.metrics["Пропущено как уже обработанные"] += 1
+                    continue
+                self.log(f"[{idx}/{len(unit_queue)}] Ищу участок {plot}: {city} {name} (API)")
+                try:
+                    self.process_quiet_snt_plot(str(plot))
+                    # Save complete plot first, then checkpoint. This is intentionally
+                    # independent of save_after_each_flat for resumable quiet runs.
+                    self.excel.save()
+                    self.mark_unit_done(key)
+                    self.metrics["Обработано участков СНТ за запуск"] += 1
+                except StopRequested:
+                    interrupted = True
+                    break
+                except Exception as exc:
+                    interrupted = True
+                    self.metrics["Остановок тихого режима"] += 1
+                    self.metrics["Ошибок"] += 1
+                    reason = str(exc) if isinstance(exc, QuietApiError) else "Не удалось обработать или сохранить участок."
+                    self.log(f"Тихий СНТ остановлен: {reason} Текущий участок не отмечен завершённым.")
+                    self.excel.append_error(str(plot), f"{city} {name} {plot}", "Тихий режим остановлен", reason)
+                    break
+                if idx < len(unit_queue) and not self.stop_event.is_set():
+                    lo = max(0.0, float(self.cfg.get("pause_min_seconds", 3) or 0))
+                    hi = max(lo, float(self.cfg.get("pause_max_seconds", 7) or lo))
+                    if not self.quiet_wait(random.uniform(lo, hi), "unit"):
+                        interrupted = True
+                        break
+        finally:
+            stats.queue_finished = time.monotonic()
+            self._quiet_task_interrupted = interrupted or self.stop_event.is_set()
+            self.metrics["Статус очереди API"] = "Прервана" if self._quiet_task_interrupted else "Завершена"
+            self.log(f"Очередь СНТ API: всего {len(unit_queue)}, обработано {self.metrics['Обработано участков СНТ за запуск']}, пропущено {self.metrics['Пропущено как уже обработанные']}.")
+
+    def process_quiet_snt_plot(self, plot_no: str) -> None:
+        city = str(self.cfg.get("snt_city") or "").strip()
+        name = str(self.cfg.get("snt_name") or "").strip()
+        quarters = parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")
+        variants = build_snt_search_addresses(city, name, plot_no, try_variants=bool(self.cfg.get("snt_try_address_variants", False)))
+        # Stage a whole plot before writing anything, including removing an old
+        # not-found row. Incomplete/blocked responses never become not-found.
+        staged = []
+        seen = set()
+        already_saved = False
+        saw_redeemed = False
+        opened = False
+        for search in variants:
+            rows = quiet_api_search_rows(self.quiet_request(QUIET_SEARCH_PATH, {"term": search, "objType": "all"}))
+            for row in rows:
+                cad = row["cad"]
+                ok, reason = snt_candidate_match_reason(row["text"], cad, city=city, name=name, plot_no=plot_no, quarters=quarters)
+                self.excel.append_search_result(search, plot_no, cad, row["text"], "Принят к открытию" if ok else "Отклонён", reason)
+                if not ok:
+                    self.excel.append_rejected(search, plot_no, cad, row["text"], "Отклонён в СНТ", reason)
+                    self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
+                    continue
+                if cad in seen:
+                    continue
+                seen.add(cad)
+                if self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_cadastrals", True) and cad in self.processed_cadastrals:
+                    already_saved = True
+                    continue
+                if row["api_type"] not in {"PARCEL", "OKS"}:
+                    self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Вид объекта не земля или ОКС", cad)
+                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                    continue
+                info = quiet_snt_card(self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]}),
+                                      row, plot_no, city=city, name=name, quarters=quarters)
+                opened = True
+                redeemed = info.status == "Погашено"
+                saw_redeemed |= redeemed
+                if redeemed and not self.cfg.get("snt_include_redeemed", True):
+                    continue
+                if not redeemed and not self.cfg.get("snt_include_actual", True):
+                    continue
+                building = not is_land_object(info.object_type)
+                if building and not self.cfg.get("snt_write_buildings", True):
+                    self.excel.append_disputed(search, plot_no, cad, info.address, "Не записано в СНТ", "Запись зданий выключена", cad)
+                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                    continue
+                staged.append((info, search, building))
+            if staged or already_saved:
+                break  # same first-successful-variant semantics as the visual mode
+        if not self.wait_control():
+            raise StopRequested("Остановка до сохранения участка СНТ")
+        if staged or already_saved or self.cfg.get("snt_recheck_not_found"):
+            self.excel.remove_snt_not_found_rows(plot_no)
+        for info, search, building in staged:
+            if building:
+                self.excel.append_snt_building(info, plot_no, search_address=search, comment="Объект, найденный по номеру участка. Связь с землёй требует проверки.")
+                metric = "Найдено зданий СНТ"
+            else:
+                self.excel.append_snt_land(info, plot_no, search_address=search, comment="Погашенный участок" if info.status == "Погашено" else "Актуальный участок")
+                metric = "Погашенных" if info.status == "Погашено" else "Найдено земельных участков СНТ"
+            self.processed_cadastrals.add(info.cadastral_number)
+            self.metrics[metric] = self.metrics.get(metric, 0) + 1
+        if not staged and not already_saved:
+            self.metrics["Не найдено"] = self.metrics.get("Не найдено", 0) + 1
+            if self.cfg.get("snt_write_not_found", True):
+                reason = "Найдены только погашенные, но они выключены настройкой" if saw_redeemed and not self.cfg.get("snt_include_redeemed", True) else "Карточки получены, но запись отключена настройками" if opened else "Не найдено подходящих земельных участков"
+                self.excel.remove_snt_not_found_rows(plot_no)
+                self.excel.append_snt_not_found(plot_no, variants[0] if variants else plot_no, reason)
+        self.log(f"  СНТ API: участок {plot_no}, записано объектов: {len(staged)}.")
 
     def collect_snt_candidates(self, search_address: str, plot_no: str) -> list[dict[str, Any]]:
         assert self.page is not None
@@ -8925,7 +9198,7 @@ class App(tk.Tk):
     def _initial_pause_preset_from_cfg(self) -> str:
         """Начальный пресет для UI: если значения совпадают с пресетом, показываем понятное имя."""
         preset = self._normalize_pause_preset_value(self.cfg.get("pause_preset", "Обычно"))
-        if self.cfg.get("quiet_api_mode") and preset == "Пользовательский":
+        if (self.cfg.get("quiet_api_mode") or self.cfg.get("snt_quiet_api_mode")) and preset == "Пользовательский":
             return preset
         try:
             lo = float(self.cfg.get("pause_min_seconds", 3))
@@ -8965,7 +9238,7 @@ class App(tk.Tk):
         return ""
 
     def _refresh_speed_preset_from_values(self, preset_var: tk.StringVar, var_map: dict[str, tk.StringVar]) -> None:
-        if "quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get() and preset_var.get() == "Пользовательский":
+        if preset_var.get() == "Пользовательский" and (("quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get()) or ("snt_quiet_api_interval_seconds" in var_map and getattr(self, "snt_quiet_api_var", None) and self.snt_quiet_api_var.get())):
             return
         name = self._preset_name_from_var_values(var_map)
         if name:
@@ -8978,7 +9251,7 @@ class App(tk.Tk):
     def _mark_custom_speed_preset(self, preset_var: tk.StringVar, var_map: dict[str, tk.StringVar]) -> None:
         if getattr(self, "_updating_speed_fields", False) or getattr(self, "_speed_controls_initializing", False):
             return
-        if "quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get() and preset_var.get() == "Пользовательский":
+        if preset_var.get() == "Пользовательский" and (("quiet_api_interval_seconds" in var_map and getattr(self, "quiet_api_var", None) and self.quiet_api_var.get()) or ("snt_quiet_api_interval_seconds" in var_map and getattr(self, "snt_quiet_api_var", None) and self.snt_quiet_api_var.get())):
             return
         name = self._preset_name_from_var_values(var_map)
         if name:
@@ -9103,6 +9376,84 @@ class App(tk.Tk):
             color = "#555555"
         self._transport_hint_var.set(hint)
         self._transport_hint_label.configure(foreground=color)
+
+    def _build_snt_transport_switch(self, parent) -> None:
+        """Two mutually exclusive, keyboard-accessible segments with native Tk colors."""
+        self.snt_quiet_api_var = tk.BooleanVar(value=self.cfg.get("snt_quiet_api_mode") is True)
+        self._snt_transport_buttons = {}
+        outer = ttk.Frame(parent)
+        outer.pack(fill=tk.X, pady=(0, 10))
+        segment = tk.Frame(outer, background="#D7DEE8", padx=2, pady=2)
+        segment.pack(fill=tk.X)
+        segment.columnconfigure(0, weight=1, uniform="transport")
+        segment.columnconfigure(1, weight=1, uniform="transport")
+        for col, quiet in enumerate((True, False)):
+            btn = tk.Button(segment, command=lambda q=quiet: self._select_snt_transport(q),
+                            relief="flat", borderwidth=0, highlightthickness=2,
+                            highlightcolor="#1D4ED8", padx=10, pady=7,
+                            font=("Segoe UI", 10), justify="left", anchor="w",
+                            takefocus=True, cursor="hand2")
+            btn.grid(row=0, column=col, sticky="nsew", padx=(0, 1) if col == 0 else (1, 0))
+            btn.bind("<Return>", lambda _event, q=quiet: (self._select_snt_transport(q), "break")[1])
+            btn.bind("<Left>", lambda _event: (self._select_snt_transport(True), self._snt_transport_buttons[True].focus_set(), "break")[-1])
+            btn.bind("<Right>", lambda _event: (self._select_snt_transport(False), self._snt_transport_buttons[False].focus_set(), "break")[-1])
+            self._snt_transport_buttons[quiet] = btn
+        self._snt_transport_hint_var = tk.StringVar(value="")
+        self._snt_transport_hint_label = ttk.Label(outer, textvariable=self._snt_transport_hint_var,
+                                               foreground="#555555", wraplength=1000)
+        self._snt_transport_hint_label.pack(anchor="w", pady=(4, 0))
+        self._refresh_snt_transport_ui()
+
+    def _select_snt_transport(self, quiet: bool) -> None:
+        if self._transport_task_running() or self.snt_quiet_api_var.get() == quiet:
+            return
+        try:
+            persist_oss_transport(self.config_path, quiet, snt=True)
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"Не удалось сохранить режим парсинга: {exc}")
+            return
+        self.cfg = dict(self.cfg, snt_quiet_api_mode=quiet)
+        self.snt_quiet_api_var.set(quiet)
+        self._refresh_snt_transport_ui()
+        self.update_snt_progress_label()
+        self.log("Выбран и сохранён режим СНТ: " + ("Тихий (API)" if quiet else "Визуальный (ручной)"))
+
+    def _refresh_snt_transport_ui(self, *_args) -> None:
+        if not hasattr(self, "_snt_transport_buttons"):
+            return
+        selected = self.snt_quiet_api_var.get()
+        for quiet, btn in self._snt_transport_buttons.items():
+            active = quiet == selected
+            heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
+            subtitle = "Прямое получение сведений, возможны ожидания лимитов" if quiet else "Имитирует ручные действия в браузере"
+            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
+            btn.configure(text=("✓  " if active else "     ") + heading + "\n" + subtitle,
+                          font=("Segoe UI", 10, "bold" if active else "normal"),
+                          background=bg, foreground=fg, disabledforeground=fg,
+                          activebackground="#1D4ED8" if active else "#E2E8F0",
+                          activeforeground=fg, highlightbackground=bg)
+        if hasattr(self, "_snt_api_speed_frame"):
+            frame = self._snt_api_speed_frame
+            if selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X, pady=(6, 0))
+            elif not selected and frame.winfo_manager():
+                frame.pack_forget()
+        if selected:
+            cfg = dict(self.cfg, parser_mode="snt", snt_quiet_api_mode=True)
+            if hasattr(self, "snt_pause_preset_var"):
+                cfg["pause_preset"] = self.snt_pause_preset_var.get()
+            for key in ("snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds"):
+                if key in self.snt_vars:
+                    cfg[key] = self.snt_vars[key].get()
+            hint = (f"Интервал API: {quiet_api_interval(cfg):g} сек.  •  "
+                    f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
+                    f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+            color = "#555555"
+        else:
+            hint = "Работа через видимый браузер. Настройки тихого API не применяются."
+            color = "#555555"
+        self._snt_transport_hint_var.set(hint)
+        self._snt_transport_hint_label.configure(foreground=color)
 
     def _refresh_oss_mode_ui(self, *_args) -> None:
         mode_label = getattr(self, "parser_mode_var", tk.StringVar(value="Реестр для ОСС")).get()
@@ -10162,6 +10513,7 @@ class App(tk.Tk):
             wiki_text.configure(state="disabled")
 
     def _build_snt_ui(self, frm: ttk.Frame) -> None:
+        self._build_snt_transport_switch(frm)
         title = ttk.Label(frm, text="СНТ / земли — парсинг", font=("Segoe UI", 14, "bold"))
         title.pack(anchor="w", pady=(0, 8))
 
@@ -10181,7 +10533,7 @@ class App(tk.Tk):
 
         self._add_labeled_entry(grid, 0, "Город / населённый пункт", "snt_city", var_map=self.snt_vars, width=35, browse_func=self._browse_snt)
         self._add_labeled_entry(grid, 1, "Название товарищества", "snt_name", var_map=self.snt_vars, width=35, browse_func=self._browse_snt)
-        self._add_labeled_entry(grid, 2, "Кадастровые кварталы: 26:12:032003; 26:12:032001", "snt_cadastral_quarters", var_map=self.snt_vars, browse_func=self._browse_snt)
+        self._add_labeled_entry(grid, 2, "Кадастровые кварталы: 00:00:000000; 00:00:000001", "snt_cadastral_quarters", var_map=self.snt_vars, browse_func=self._browse_snt)
         self._add_labeled_entry(grid, 3, "Начальный участок", "snt_start_plot", var_map=self.snt_vars, width=12, browse_func=self._browse_snt)
         self._add_labeled_entry(grid, 4, "Конечный участок", "snt_end_plot", var_map=self.snt_vars, width=12, browse_func=self._browse_snt)
         self._add_labeled_entry(grid, 5, "Доп. участки: 860А, 1309/1", "snt_extra_unit_numbers", var_map=self.snt_vars, browse_func=self._browse_snt)
@@ -10260,7 +10612,24 @@ class App(tk.Tk):
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
             self.bind_editable_widget(opt_entry)
+        api_speed = self._snt_api_speed_frame = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
+        ttk.Label(api_speed, text="Интервал после ответа: Быстро 2 / Обычно 3 / Медленно 5 сек.").grid(row=0, column=0, columnspan=2, sticky="w")
+        for idx, (label, key) in enumerate([
+            ("Интервал API, сек (только Пользовательский; от 2)", "snt_quiet_api_interval_seconds"),
+            ("Первое ожидание лимита, сек (от 600)", "snt_quiet_limit_initial_seconds"),
+            ("Последующие ожидания лимита, сек (от 120)", "snt_quiet_limit_repeat_seconds"),
+        ], start=1):
+            ttk.Label(api_speed, text=label).grid(row=idx, column=0, sticky="w", padx=(0, 8), pady=2)
+            var = tk.StringVar(value=str(self.cfg.get(key, DEFAULT_CONFIG[key])))
+            self.snt_vars[key] = var
+            entry = ttk.Entry(api_speed, textvariable=var, width=8)
+            entry.grid(row=idx, column=1, sticky="w", pady=2)
+            self.bind_editable_widget(entry)
         self._bind_speed_controls(self.snt_pause_preset_var, self.snt_vars)
+        for var in (self.snt_pause_preset_var, self.snt_vars["snt_quiet_api_interval_seconds"],
+                    self.snt_vars["snt_quiet_limit_initial_seconds"], self.snt_vars["snt_quiet_limit_repeat_seconds"]):
+            var.trace_add("write", self._refresh_snt_transport_ui)
+        self._refresh_snt_transport_ui()
 
         buttons = ttk.Frame(frm)
         buttons.pack(fill=tk.X, pady=12)
@@ -10331,7 +10700,7 @@ class App(tk.Tk):
                     value = int(value)
                 except Exception:
                     value = DEFAULT_CONFIG.get(key)
-            if key in {"pause_min_seconds", "pause_max_seconds", "retry_delay_seconds", "rate_limit_pause_seconds"}:
+            if key in {"pause_min_seconds", "pause_max_seconds", "retry_delay_seconds", "rate_limit_pause_seconds", "snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds"}:
                 try:
                     value = float(value)
                 except Exception:
@@ -10342,6 +10711,7 @@ class App(tk.Tk):
         # start_flat/end_flat/extra/manual/output/template. Маппинг делаем только
         # во временном cfg для запуска, не загрязняя вкладку ОСС.
         cfg["parser_mode"] = "snt"
+        cfg["snt_quiet_api_mode"] = bool(getattr(self, "snt_quiet_api_var", tk.BooleanVar(value=False)).get())
         cfg["collect_cadastral_only"] = False
         cfg["start_flat"] = int(cfg.get("snt_start_plot") or 1)
         cfg["end_flat"] = int(cfg.get("snt_end_plot") or cfg.get("start_flat") or 1)
@@ -10384,7 +10754,8 @@ class App(tk.Tk):
             "snt_output_path", "snt_template_path",
             "snt_include_actual", "snt_include_redeemed", "snt_write_buildings",
             "snt_only_land", "snt_write_not_found", "snt_try_address_variants",
-            "snt_append_existing",
+            "snt_append_existing", "snt_quiet_api_mode",
+            "snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds",
             "search_numbered_units", "auto_output_filename", "resume_enabled",
             "skip_done_units", "skip_done_cadastrals",
             "pause_preset", "pause_min_seconds", "pause_max_seconds",
@@ -10405,13 +10776,7 @@ class App(tk.Tk):
 
     def current_snt_progress_path(self) -> Path:
         cfg = self.collect_snt_cfg()
-        city = str(cfg.get("snt_city") or "").strip()
-        name = str(cfg.get("snt_name") or "").strip()
-        quarters = "_".join(parse_cadastral_quarters(cfg.get("snt_cadastral_quarters") or "")) or "all_quarters"
-        start_plot = str(cfg.get("snt_start_plot") or cfg.get("start_flat") or 1)
-        end_plot = str(cfg.get("snt_end_plot") or cfg.get("end_flat") or start_plot)
-        slug = filename_slug(f"snt_{city}_{name}_{quarters}_{start_plot}-{end_plot}") or "progress_snt"
-        return self.base_dir / "state" / f"progress_{slug}.json"
+        return snt_progress_path(self.base_dir, cfg, int(cfg["start_flat"]), int(cfg["end_flat"]))
 
     def update_snt_progress_label(self) -> None:
         try:
@@ -10440,7 +10805,7 @@ class App(tk.Tk):
             if progress_path.exists():
                 data = json.loads(progress_path.read_text(encoding="utf-8"))
                 out = Path(str(data.get("output_path") or ""))
-                if out.exists():
+                if out.is_file() and snt_workbook_matches_transport(out, self.snt_quiet_api_var.get()):
                     return out
         except Exception:
             pass
@@ -10453,14 +10818,17 @@ class App(tk.Tk):
             out = Path(raw)
             if not out.is_absolute():
                 out = self.base_dir / out
-            if out.exists():
-                return out
+            try:
+                if out.is_file() and snt_workbook_matches_transport(out, self.snt_quiet_api_var.get()):
+                    return out
+            except Exception:
+                pass
         return None
 
     def start_snt_recheck_not_found(self) -> None:
         result_path = self.resolve_snt_result_path_for_recheck()
         if not result_path:
-            messagebox.showwarning(APP_TITLE, "Не найден итоговый файл СНТ для перепроверки.")
+            messagebox.showwarning(APP_TITLE, "Не найден итоговый файл СНТ выбранного способа парсинга для перепроверки.")
             return
         plots = collect_snt_not_found_plots_from_workbook(result_path)
         if not plots:
@@ -11710,6 +12078,7 @@ class App(tk.Tk):
                 "pause_preset", "pause_min_seconds", "pause_max_seconds",
                 "retry_count", "retry_delay_seconds", "rate_limit_pause_seconds", "rate_limit_retry_count",
                 "quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds",
+                "snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds",
                 "try_address_variants", "strict_street_match", "strict_house_match",
                 "snt_try_address_variants", "snt_include_actual", "snt_include_redeemed", "snt_write_buildings", "snt_write_not_found",
                 "skip_done_cadastrals",
@@ -11728,7 +12097,7 @@ class App(tk.Tk):
         worker_active = bool(self.worker and self.worker.is_alive())
         paused = worker_active and not self.pause_event.is_set()
         idle = worker_active and bool(getattr(self.worker, "idle", False))
-        for btn in getattr(self, "_transport_buttons", {}).values():
+        for btn in [*getattr(self, "_transport_buttons", {}).values(), *getattr(self, "_snt_transport_buttons", {}).values()]:
             state = "disabled" if worker_active and not idle else "normal"
             if str(btn.cget("state")) != state:
                 btn.configure(state=state)
