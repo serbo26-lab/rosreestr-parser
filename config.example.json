@@ -78,7 +78,7 @@
   "snt_append_existing": true,
   "oss_export_format": "burmistr",
   "match_oss_export_format": "burmistr",
-  "snt_try_address_variants": true,
+  "snt_try_address_variants": false,
   "snt_write_buildings": true,
   "snt_update_old_registry_path": "",
   "snt_update_new_result_path": "",

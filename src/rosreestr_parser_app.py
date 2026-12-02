@@ -424,6 +424,10 @@ def migrate_legacy_address_variants(cfg: dict[str, Any]) -> dict[str, Any]:
     if not cfg.get(marker):
         cfg["try_address_variants"] = False
         cfg[marker] = True
+    snt_marker = "snt_address_variants_default_off_applied"
+    if not cfg.get(snt_marker):
+        cfg["snt_try_address_variants"] = False
+        cfg[snt_marker] = True
     return cfg
 
 
@@ -10552,29 +10556,7 @@ class App(tk.Tk):
         )
         note.pack(anchor="w", pady=(0, 6))
 
-        log_toolbar = ttk.Frame(frm)
-        log_toolbar.pack(fill=tk.X, pady=(0, 4))
-        ttk.Button(log_toolbar, text="Копировать выделенное", command=self.copy_selected_log).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(log_toolbar, text="Копировать весь лог", command=self.copy_all_log).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(log_toolbar, text="Выделить весь лог", command=self.select_all_log).pack(side=tk.LEFT, padx=(0, 6))
-
-        log_frame = ttk.Frame(frm)
-        log_frame.pack(fill=tk.BOTH, expand=True)
-        self.log_text = tk.Text(log_frame, height=10, wrap="word", font=("Consolas", 10), undo=False)
-        log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=log_scroll.set)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.log_text.bind("<Control-a>", lambda e: (self.select_all_log(), "break"))
-        self.log_text.bind("<Control-A>", lambda e: (self.select_all_log(), "break"))
-        self.log_text.bind("<Control-c>", lambda e: (self.copy_selected_log(), "break"))
-        self.log_text.bind("<Control-C>", lambda e: (self.copy_selected_log(), "break"))
-        self.log_text.bind("<Control-KeyPress>", self._log_ctrl_keypress)
-        self.log_text.bind("<Button-3>", self.show_log_menu)
-        self.log_menu = tk.Menu(self, tearoff=0)
-        self.log_menu.add_command(label="Копировать", command=self.copy_selected_log)
-        self.log_menu.add_command(label="Копировать всё", command=self.copy_all_log)
-        self.log_menu.add_command(label="Выделить всё", command=self.select_all_log)
+        self.log_text = self._build_parser_log_panel(frm, "Лог ОСС", "oss")
 
         self._build_snt_ui(snt_tab)
         self._build_snt_update_ui(snt_update_tab)
@@ -11406,14 +11388,7 @@ class App(tk.Tk):
         row3.pack(fill=tk.X)
         ttk.Button(row3, text="Сбросить прогресс СНТ", command=self.reset_snt_progress_from_ui).pack(side=tk.LEFT, padx=(0, 8))
 
-        log_frame = ttk.LabelFrame(frm, text="Лог СНТ", padding=6)
-        log_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
-        self.snt_log_text = tk.Text(log_frame, height=10, wrap="word", font=("Consolas", 10), undo=False)
-        snt_log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.snt_log_text.yview)
-        self.snt_log_text.configure(yscrollcommand=snt_log_scroll.set)
-        self.snt_log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        snt_log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.bind_editable_widget(self.snt_log_text)
+        self.snt_log_text = self._build_parser_log_panel(frm, "Лог СНТ", "snt")
         self.update_snt_progress_label()
 
     def _browse_snt(self, key: str, mode: str) -> None:
@@ -12335,39 +12310,117 @@ class App(tk.Tk):
             self.vars[key].set(path)
             self._remember_dir_for_key(key, path)
 
-    def select_all_log(self) -> None:
-        self.log_text.tag_add("sel", "1.0", "end-1c")
-        self.log_text.focus_set()
+    def _build_parser_log_panel(self, parent, title: str, mode: str):
+        panel = ttk.LabelFrame(parent, text=title, padding=6)
+        panel.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        toolbar = ttk.Frame(panel)
+        toolbar.pack(fill=tk.X, pady=(0, 4))
+        body = ttk.Frame(panel)
+        body.pack(fill=tk.BOTH, expand=True)
+        widget = tk.Text(body, height=10, wrap="word", font=("Consolas", 10), undo=False)
+        scroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=widget.yview)
+        widget.configure(yscrollcommand=scroll.set)
+        widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-    def copy_selected_log(self) -> None:
+        actions = (
+            ("Копировать выделенное", lambda: self.copy_selected_log(widget)),
+            ("Копировать весь лог", lambda: self.copy_all_log(widget)),
+            ("Выделить весь лог", lambda: self.select_all_log(widget)),
+            ("Сохранить в TXT", lambda: self.save_log_txt(widget, mode)),
+            ("Очистить лог", lambda: self.clear_log(widget)),
+        )
+        menu = tk.Menu(widget, tearoff=0)
+        for label, command in actions:
+            ttk.Button(toolbar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 6))
+            menu.add_command(label=label, command=command)
+
+        def select_all(_event):
+            self.select_all_log(widget)
+            return "break"
+
+        def copy_selected(_event):
+            self.copy_selected_log(widget)
+            return "break"
+
+        for sequence in ("<Control-a>", "<Control-A>"):
+            widget.bind(sequence, select_all)
+        for sequence in ("<Control-c>", "<Control-C>"):
+            widget.bind(sequence, copy_selected)
+        widget.bind("<Control-KeyPress>", self._log_ctrl_keypress)
+        widget.bind("<Button-3>", lambda event: self.show_log_menu(event, menu))
+        return widget
+
+    def select_all_log(self, widget=None) -> None:
+        widget = self.log_text if widget is None else widget
+        widget.tag_add("sel", "1.0", "end-1c")
+        widget.focus_set()
+
+    def copy_selected_log(self, widget=None) -> None:
+        widget = self.log_text if widget is None else widget
         try:
-            text = self.log_text.get("sel.first", "sel.last")
+            text = widget.get("sel.first", "sel.last")
         except tk.TclError:
             text = ""
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
 
-    def copy_all_log(self) -> None:
-        text = self.log_text.get("1.0", "end-1c")
+    def copy_all_log(self, widget=None) -> None:
+        widget = self.log_text if widget is None else widget
+        text = widget.get("1.0", "end-1c")
         self.clipboard_clear()
         self.clipboard_append(text)
 
-    def show_log_menu(self, event: tk.Event) -> str:
+    def clear_log(self, widget) -> None:
+        if not widget.get("1.0", "end-1c"):
+            return
+        if messagebox.askyesno(APP_TITLE, "Очистить текст лога в этой вкладке?\n\nExcel, файлы и прогресс парсинга не изменятся."):
+            widget.delete("1.0", tk.END)
+
+    def save_log_txt(self, widget, mode: str) -> None:
+        text = widget.get("1.0", "end-1c")
+        if not text:
+            messagebox.showinfo(APP_TITLE, "Лог пуст.")
+            return
+        key = "snt_output_path" if mode == "snt" else "output_path"
+        variables = self.snt_vars if mode == "snt" else self.vars
+        value = variables[key].get() if key in variables else self.cfg.get(key, "output/result.xlsx")
+        output = Path(str(value or "output/result.xlsx"))
+        if not output.is_absolute():
+            output = self.base_dir / output
+        initial_dir = output.parent if output.parent.is_dir() else self.base_dir
+        path = filedialog.asksaveasfilename(
+            title="Сохранить лог в TXT",
+            initialdir=str(initial_dir),
+            initialfile=f"log_{mode}_{datetime.now():%Y%m%d_%H%M%S}.txt",
+            defaultextension=".txt",
+            filetypes=[("Текстовые файлы", "*.txt"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
         try:
-            self.log_menu.tk_popup(event.x_root, event.y_root)
+            Path(path).write_text(text, encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror(APP_TITLE, f"Не удалось сохранить лог: {exc}")
+            return
+        messagebox.showinfo(APP_TITLE, f"Лог сохранён:\n{path}")
+
+    def show_log_menu(self, event: tk.Event, menu) -> str:
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
         finally:
-            self.log_menu.grab_release()
+            menu.grab_release()
         return "break"
 
     def _log_ctrl_keypress(self, event: tk.Event) -> str | None:
-        # Для русской раскладки на Windows: A=65, C=67.
+        # Windows virtual-key codes work in the Russian keyboard layout too.
         keycode = getattr(event, "keycode", None)
         if keycode == 65:
-            self.select_all_log()
+            self.select_all_log(event.widget)
             return "break"
         if keycode == 67:
-            self.copy_selected_log()
+            self.copy_selected_log(event.widget)
             return "break"
         return None
 
