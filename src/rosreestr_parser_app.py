@@ -2826,6 +2826,44 @@ def snt_progress_path(base: Path, cfg: dict[str, Any], start: int, end: int) -> 
     return base / "state" / f"progress_{slug}.json"
 
 
+def quiet_snt_extension_candidates(base: Path, cfg: dict[str, Any], start: int, end: int) -> list[tuple[Path, dict[str, Any]]]:
+    """Offer explicit continuation only for an unambiguous earlier quiet range."""
+    if not (quiet_api_enabled(cfg) and cfg.get("resume_enabled", True)
+            and cfg.get("snt_append_existing", True) and cfg.get("auto_output_filename", True)
+            and cfg.get("skip_done_cadastrals", True)
+            and cfg.get("search_numbered_units", True) and not cfg.get("snt_recheck_not_found")):
+        return []
+    target = snt_progress_path(base, cfg, start, end)
+    if target.exists():
+        return []
+    address = f"{cfg.get('snt_city') or ''} {cfg.get('snt_name') or ''}".strip()
+    output = Path(cfg.get("output_path") or "output/result.xlsx")
+    if not output.is_absolute():
+        output = base / output
+    candidates = {}
+    for path in target.parent.glob("progress_snt_quiet_*.json"):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            old_start, old_end = state.get("start_flat"), state.get("end_flat")
+            if (type(old_start) is not int or type(old_end) is not int
+                    or old_start != start or not start <= old_end < end
+                    or state.get("address_prefix") != address
+                    or path != snt_progress_path(base, cfg, old_start, old_end)
+                    or not isinstance(state.get("done_units"), list)):
+                continue
+            previous = Path(state["output_path"])
+            if (not previous.is_absolute() or previous.parent.resolve() != output.parent.resolve()
+                    or not previous.is_file() or not snt_workbook_matches_transport(previous, True)):
+                continue
+            key = previous.resolve()
+            if key not in candidates or old_end > candidates[key][1]["end_flat"]:
+                candidates[key] = (path, state)
+        except Exception:
+            # Invalid, foreign or inaccessible checkpoints are not adopted.
+            continue
+    return list(candidates.values())
+
+
 def quiet_snt_scalar(value: Any) -> str:
     if value is None or value == "":
         return ""
@@ -6035,6 +6073,12 @@ class ParserWorker(threading.Thread):
         resume_enabled = bool(self.cfg.get("resume_enabled", True))
         self.progress_path = self.build_progress_path(base, address_prefix, start_flat, end_flat)
         self.progress_state = self.load_progress_state(self.progress_path) if resume_enabled else {}
+        if self.is_snt_mode() and quiet_api_enabled(self.cfg) and self.cfg.get("_snt_extend_from"):
+            choices = quiet_snt_extension_candidates(base, self.cfg, start_flat, end_flat)
+            if len(choices) != 1 or str(choices[0][0]) != self.cfg["_snt_extend_from"]:
+                raise QuietApiError("СНТ: прежний прогресс изменился; запустите задачу повторно.")
+            self.progress_state = choices[0][1]
+            self.log(f"СНТ: расширение диапазона с сохранением прежнего Excel: {self.progress_state['output_path']}")
         if resume_enabled and self.progress_state.get("output_path") and not Path(str(self.progress_state.get("output_path"))).exists():
             self.log(
                 "Найден файл прогресса, но прежний Excel-результат отсутствует. "
@@ -6387,6 +6431,8 @@ class ParserWorker(threading.Thread):
                 "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
                 "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
             })
+            if self.is_snt_mode():
+                summary["Участков с неполными карточками"] = self.metrics.get("Участков с неполными карточками", 0)
             summary.update(self.quiet_stats().summary(int(self.metrics.get("Обработано участков СНТ за запуск" if self.is_snt_mode() else "Обработано номеров API за запуск", 0))))
         self.excel.write_summary(summary)
 
@@ -6821,6 +6867,7 @@ class ParserWorker(threading.Thread):
         stats.queue_started = time.monotonic()
         self.metrics["Временных ошибок API"] = 0
         self.metrics["Остановок тихого режима"] = 0
+        self.metrics["Участков с неполными карточками"] = 0
         interrupted = False
         try:
             self.seed_quiet_snt_cadastrals()
@@ -6834,12 +6881,18 @@ class ParserWorker(threading.Thread):
                     continue
                 self.log(f"[{idx}/{len(unit_queue)}] Ищу участок {plot}: {city} {name} (API)")
                 try:
-                    self.process_quiet_snt_plot(str(plot))
-                    # Save complete plot first, then checkpoint. This is intentionally
-                    # independent of save_after_each_flat for resumable quiet runs.
+                    complete = self.process_quiet_snt_plot(str(plot))
+                    # Save available rows and diagnostics before checkpointing.
                     self.excel.save()
-                    self.mark_unit_done(key)
-                    self.metrics["Обработано участков СНТ за запуск"] += 1
+                    if complete:
+                        self.mark_unit_done(key)
+                        self.metrics["Обработано участков СНТ за запуск"] += 1
+                    else:
+                        # Keep the plot eligible for a later ordinary resume.
+                        self.done_units.discard(key)
+                        if self.cfg.get("resume_enabled", True):
+                            self.save_progress_state()
+                        self.metrics["Участков с неполными карточками"] += 1
                 except StopRequested:
                     interrupted = True
                     break
@@ -6859,11 +6912,13 @@ class ParserWorker(threading.Thread):
                         break
         finally:
             stats.queue_finished = time.monotonic()
-            self._quiet_task_interrupted = interrupted or self.stop_event.is_set()
-            self.metrics["Статус очереди API"] = "Прервана" if self._quiet_task_interrupted else "Завершена"
-            self.log(f"Очередь СНТ API: всего {len(unit_queue)}, обработано {self.metrics['Обработано участков СНТ за запуск']}, пропущено {self.metrics['Пропущено как уже обработанные']}.")
+            pending = self.metrics["Участков с неполными карточками"]
+            stopped = interrupted or self.stop_event.is_set()
+            self._quiet_task_interrupted = stopped or bool(pending)
+            self.metrics["Статус очереди API"] = "Прервана" if stopped else "Не завершена: отсутствуют карточки" if pending else "Завершена"
+            self.log(f"Очередь СНТ API: всего {len(unit_queue)}, обработано {self.metrics['Обработано участков СНТ за запуск']}, пропущено {self.metrics['Пропущено как уже обработанные']}, неполных {pending}.")
 
-    def process_quiet_snt_plot(self, plot_no: str) -> None:
+    def process_quiet_snt_plot(self, plot_no: str) -> bool:
         city = str(self.cfg.get("snt_city") or "").strip()
         name = str(self.cfg.get("snt_name") or "").strip()
         quarters = parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")
@@ -6873,8 +6928,9 @@ class ParserWorker(threading.Thread):
         staged = []
         seen = set()
         already_saved = False
-        saw_redeemed = False
         opened = False
+        pending = False
+        filtered = False
         for search in variants:
             rows = quiet_api_search_rows(self.quiet_request(QUIET_SEARCH_PATH, {"term": search, "objType": "all"}))
             for row in rows:
@@ -6895,26 +6951,36 @@ class ParserWorker(threading.Thread):
                     self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Вид объекта не земля или ОКС", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     continue
-                info = quiet_snt_card(self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]}),
-                                      row, plot_no, city=city, name=name, quarters=quarters)
-                opened = True
-                redeemed = info.status == "Погашено"
-                saw_redeemed |= redeemed
-                if redeemed and not self.cfg.get("snt_include_redeemed", True):
+                redeemed = row["actual"] is False
+                if (redeemed and not self.cfg.get("snt_include_redeemed", True)
+                        or not redeemed and not self.cfg.get("snt_include_actual", True)):
+                    filtered = True
                     continue
-                if not redeemed and not self.cfg.get("snt_include_actual", True):
-                    continue
-                building = not is_land_object(info.object_type)
-                if building and not self.cfg.get("snt_write_buildings", True):
-                    self.excel.append_disputed(search, plot_no, cad, info.address, "Не записано в СНТ", "Запись зданий выключена", cad)
+                if row["api_type"] == "OKS" and not self.cfg.get("snt_write_buildings", True):
+                    filtered = True
+                    self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Запись зданий выключена", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     continue
+                payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]})
+                # Only the exact empty schema for a confirmed inactive search entry
+                # is recoverable. Keep its identity in the journal and leave the
+                # plot pending; an active or malformed card still stops the queue.
+                if (redeemed and isinstance(payload, dict) and type(payload.get("count")) is int
+                        and payload["count"] == 0 and payload.get("elements") == []):
+                    pending = True
+                    self.excel.append_disputed(search, plot_no, cad, row["text"], "Требуется перепроверка", "Погашенный объект в поиске, карточка API отсутствует", cad)
+                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                    self.log(f"  СНТ API: погашенный КН {cad} без карточки; участок будет перепроверен при продолжении.")
+                    continue
+                info = quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters)
+                opened = True
+                building = not is_land_object(info.object_type)
                 staged.append((info, search, building))
             if staged or already_saved:
                 break  # same first-successful-variant semantics as the visual mode
         if not self.wait_control():
             raise StopRequested("Остановка до сохранения участка СНТ")
-        if staged or already_saved:
+        if staged or already_saved or pending:
             self.excel.remove_snt_not_found_rows(plot_no)
         for info, search, building in staged:
             if building:
@@ -6925,13 +6991,14 @@ class ParserWorker(threading.Thread):
                 metric = "Погашенных" if info.status == "Погашено" else "Найдено земельных участков СНТ"
             self.processed_cadastrals.add(info.cadastral_number)
             self.metrics[metric] = self.metrics.get(metric, 0) + 1
-        if not staged and not already_saved:
+        if not staged and not already_saved and not pending:
             self.metrics["Не найдено"] = self.metrics.get("Не найдено", 0) + 1
             if self.cfg.get("snt_write_not_found", True):
-                reason = "Найдены только погашенные, но они выключены настройкой" if saw_redeemed and not self.cfg.get("snt_include_redeemed", True) else "Карточки получены, но запись отключена настройками" if opened else "Не найдено подходящих земельных участков"
+                reason = "Найдены объекты, но запись отключена настройками" if filtered or opened else "Не найдено подходящих земельных участков"
                 self.excel.remove_snt_not_found_rows(plot_no)
                 self.excel.append_snt_not_found(plot_no, variants[0] if variants else plot_no, reason)
         self.log(f"  СНТ API: участок {plot_no}, записано объектов: {len(staged)}.")
+        return not pending
 
     def collect_snt_candidates(self, search_address: str, plot_no: str) -> list[dict[str, Any]]:
         assert self.page is not None
@@ -11015,6 +11082,25 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "Парсер уже запущен.")
             return
         cfg = self.save_snt_settings()
+        choices = quiet_snt_extension_candidates(self.base_dir, cfg, int(cfg["start_flat"]), int(cfg["end_flat"]))
+        if len(choices) == 1:
+            previous, state = choices[0]
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                f"Найден результат прежнего диапазона {state['start_flat']}–{state['end_flat']}.\n"
+                f"{state['output_path']}\n\n"
+                "Продолжить в том же Excel с прежним прогрессом?\n"
+                "Выбирайте «Да», только если фильтры и настройки отбора не изменились.\n"
+                "«Нет» — новый результат; «Отмена» — не запускать.")
+            if answer is None:
+                return
+            if answer:
+                cfg["_snt_extend_from"] = str(previous)
+        elif len(choices) > 1:
+            messagebox.showwarning(APP_TITLE, "Найдено несколько прежних результатов СНТ. "
+                                   "Для дозаписи выберите нужный Excel вручную и выключите автоимя. "
+                                   "Автоматическое объединение не выполняется.")
+            return
         if self.worker and self.worker.is_alive():
             if getattr(self.worker, "idle", False):
                 self.pause_event.set()

@@ -787,7 +787,7 @@ class TestQuietSnt(unittest.TestCase):
         w.cfg["snt_recheck_not_found"] = True
         w.quiet_request = Mock(side_effect=[
             [dict(search_item(C1, self.ADDRESS), type="PARCEL"), dict(search_item(C2, self.ADDRESS, False), type="PARCEL")],
-            self.payload(), {"count": 0, "elements": []}])
+            self.payload(), {"count": 1, "elements": []}])
         with self.assertRaises(app.QuietApiError):
             w.process_quiet_snt_plot(self.PLOT)
         w.excel.append_snt_land.assert_not_called()
@@ -797,10 +797,105 @@ class TestQuietSnt(unittest.TestCase):
     def test_filter_quarters_and_disabled_status(self):
         w = self.make_worker()
         w.cfg["snt_include_redeemed"] = False
-        w.quiet_request = Mock(side_effect=[[dict(search_item(C2, self.ADDRESS, False), type="PARCEL")], self.payload(C2, status="0")])
+        w.quiet_request = Mock(side_effect=[[dict(search_item(C2, self.ADDRESS, False), type="PARCEL")]])
         w.process_quiet_snt_plot(self.PLOT)
+        self.assertEqual(w.quiet_request.call_count, 1)
         w.excel.append_snt_land.assert_not_called()
         w.excel.append_snt_not_found.assert_called_once()
+
+    def test_disabled_candidates_never_request_cards(self):
+        for settings, kind, actual in [
+            ({"snt_include_actual": False}, "PARCEL", True),
+            ({"snt_include_redeemed": False}, "PARCEL", False),
+            ({"snt_write_buildings": False}, "OKS", True),
+        ]:
+            with self.subTest(settings=settings):
+                w = self.make_worker()
+                w.cfg.update(settings)
+                w.quiet_request = Mock(side_effect=[[dict(search_item(C1, self.ADDRESS, actual), type=kind)]])
+                self.assertTrue(w.process_quiet_snt_plot(self.PLOT))
+                self.assertEqual(w.quiet_request.call_count, 1)
+                w.excel.append_snt_land.assert_not_called()
+                w.excel.append_snt_building.assert_not_called()
+
+    def test_inactive_empty_preserves_identity_and_other_cards(self):
+        w = self.make_worker()
+        w.quiet_request = Mock(side_effect=[
+            [dict(search_item(C1, self.ADDRESS, False), type="PARCEL"),
+             dict(search_item(C2, self.ADDRESS), type="PARCEL")],
+            {"count": 0, "elements": []}, self.payload(C2)])
+        self.assertFalse(w.process_quiet_snt_plot(self.PLOT))
+        w.excel.append_disputed.assert_called_once()
+        self.assertIn(C1, w.excel.append_disputed.call_args.args)
+        w.excel.append_snt_land.assert_called_once()
+        w.excel.append_snt_not_found.assert_not_called()
+        self.assertEqual(w.processed_cadastrals, {C2})
+
+    def test_active_empty_still_stops(self):
+        w = self.make_worker()
+        w.quiet_request = Mock(side_effect=[
+            [dict(search_item(C1, self.ADDRESS), type="PARCEL")],
+            {"count": 0, "elements": []}])
+        with self.assertRaises(app.QuietApiError):
+            w.process_quiet_snt_plot(self.PLOT)
+        w.excel.append_snt_land.assert_not_called()
+        w.excel.append_snt_not_found.assert_not_called()
+
+    def test_pending_plot_does_not_stop_next_plot_or_checkpoint_pending(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = self.make_worker()
+            w.cfg.update(resume_enabled=True, pause_min_seconds=0, pause_max_seconds=0)
+            w.stop_event = threading.Event()
+            w.done_units = set()
+            w.progress_state = {}
+            w.progress_path = root / "state.json"
+            w.metrics = {"Обработано участков СНТ за запуск": 0, "Пропущено как уже обработанные": 0, "Ошибок": 0}
+            w.excel = app.ExcelOutput(root / "absent.xlsx", root / "synthetic_quiet.xlsx", Mock(), export_format="snt")
+            w.excel.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+            address9 = self.ADDRESS.replace("участок 8", "участок 9")
+            p2 = self.payload(C2)
+            p2["elements"][0]["address"]["readableAddress"] = address9
+            w.quiet_request = Mock(side_effect=[
+                [dict(search_item(C1, self.ADDRESS, False), type="PARCEL")], {"count": 0, "elements": []},
+                [dict(search_item(C2, address9), type="PARCEL")], p2])
+            w.process_quiet_snt_queue(["8", "9"], self.CITY, self.NAME)
+            self.assertEqual(w.done_units, {"9"})
+            self.assertEqual(w.load_progress_state(w.progress_path)["done_units"], ["9"])
+            self.assertEqual(w.metrics["Участков с неполными карточками"], 1)
+            self.assertTrue(w._quiet_task_interrupted)
+            self.assertEqual(w.metrics["Ошибок"], 0)
+            self.assertEqual(w.excel.snt_ws.max_row, 2)
+            self.assertEqual(w.excel.snt_ws.cell(2, 3).value, C2)
+
+    def test_range_extension_candidates_are_scoped_and_explicit(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "synthetic_quiet.xlsx"
+            x = app.ExcelOutput(root / "absent.xlsx", out, Mock(), export_format="snt")
+            x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+            x.save()
+            cfg = {"parser_mode": "snt", "snt_quiet_api_mode": True, "snt_city": self.CITY,
+                   "snt_name": self.NAME, "output_path": str(root / "result.xlsx")}
+            old = app.snt_progress_path(root, cfg, 1, 10)
+            old.parent.mkdir()
+            state = {"start_flat": 1, "end_flat": 10, "address_prefix": f"{self.CITY} {self.NAME}",
+                     "output_path": str(out), "done_units": ["8"]}
+            old.write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 1, 20), [(old, state)])
+            for changed in ({"snt_quiet_api_mode": False}, {"resume_enabled": False},
+                            {"snt_append_existing": False}, {"snt_cadastral_quarters": "00:00:000001"},
+                            {"snt_name": "Другое"}, {"auto_output_filename": False}):
+                self.assertEqual(app.quiet_snt_extension_candidates(root, dict(cfg, **changed), 1, 20), [])
+            self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 2, 20), [])
+            target = app.snt_progress_path(root, cfg, 1, 20)
+            target.write_text("{}", encoding="utf-8")
+            self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 1, 20), [])
+            target.unlink()
+            out.unlink()
+            self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 1, 20), [])
 
 
     def test_old_snt_settings_migrate_then_remain_independent(self):
@@ -882,7 +977,7 @@ class TestQuietSnt(unittest.TestCase):
             w.quiet_request = Mock(side_effect=[
                 [dict(search_item(C1, self.ADDRESS), type="PARCEL")], self.payload(),
                 [dict(search_item(C2, address9), type="PARCEL"), dict(search_item(c3, address9, False), type="PARCEL")],
-                p2, {"count": 0, "elements": []}])
+                p2, {"count": 1, "elements": []}])
             w.process_quiet_snt_queue(["8","9"], self.CITY, self.NAME)
             self.assertTrue(w._quiet_task_interrupted)
             self.assertEqual(w.done_units, {"8"})
