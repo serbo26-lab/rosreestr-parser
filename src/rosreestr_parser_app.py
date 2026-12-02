@@ -9984,6 +9984,8 @@ class App(tk.Tk):
         self._nav_buttons = {}
         self._pages = []
         self._page_footers = {}
+        self._parser_layouts = {}
+        self._parser_logs = {}
 
         def nav(index: int, title: str, *, inset: bool = False) -> None:
             button = ttk.Button(sidebar, text=title, style="Nav.TButton",
@@ -10020,11 +10022,16 @@ class App(tk.Tk):
         self._pages.append(outer)
         if pinned:
             footer = ttk.Frame(outer, padding=(12, 3, 12, 5))
-            footer.pack(side=tk.BOTTOM, fill=tk.X)
+            footer.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=True)
             ttk.Separator(outer).pack(side=tk.BOTTOM, fill=tk.X)
 
         viewport = ttk.Frame(outer)
-        viewport.pack(fill=tk.BOTH, expand=True)
+        if pinned:
+            viewport.configure(height=300)
+            viewport.grid_propagate(False)
+            viewport.pack(side=tk.TOP, fill=tk.X)
+        else:
+            viewport.pack(fill=tk.BOTH, expand=True)
         viewport.rowconfigure(0, weight=1)
         viewport.columnconfigure(0, weight=1)
         canvas = tk.Canvas(viewport, highlightthickness=0, background="#FFFFFF")
@@ -10036,22 +10043,41 @@ class App(tk.Tk):
         content = ttk.Frame(canvas, padding=(14, 8, 14, 8))
         if pinned:
             self._page_footers[content] = footer
+            self._parser_layouts[content] = (outer, canvas, footer, horizontal)
+            outer.bind("<Configure>", self.adjust_log_heights, add="+")
         window_id = canvas.create_window((0, 0), window=content, anchor="nw")
 
-        def resize_content(_event=None) -> None:
+        resize_pending = False
+
+        def apply_content_size() -> None:
+            nonlocal resize_pending
+            resize_pending = False
+            if not canvas.winfo_ismapped() or canvas.winfo_width() <= 1:
+                return
             available = canvas.winfo_width()
             width = max(available, content.winfo_reqwidth())
             if int(float(canvas.itemcget(window_id, "width"))) != width:
                 canvas.itemconfigure(window_id, width=width)
-            canvas.configure(scrollregion=(0, 0, width, max(content.winfo_reqheight(), canvas.winfo_height())))
-            if width > available:
+            region = (0, 0, width, max(content.winfo_reqheight(), canvas.winfo_height()))
+            if tuple(map(int, canvas.cget("scrollregion").split())) != region:
+                canvas.configure(scrollregion=region)
+            if width > available and not horizontal.winfo_manager():
                 horizontal.grid(row=1, column=0, sticky="ew")
-            else:
+            elif width <= available and horizontal.winfo_manager():
                 horizontal.grid_remove()
                 canvas.xview_moveto(0)
+            if pinned:
+                self.adjust_log_heights()
+
+        def resize_content(_event=None) -> None:
+            nonlocal resize_pending
+            if not resize_pending:
+                resize_pending = True
+                self.after(20, apply_content_size)
 
         content.bind("<Configure>", resize_content)
         canvas.bind("<Configure>", resize_content)
+        canvas.bind("<Map>", resize_content, add="+")
         if not hasattr(self, "_scrollable_canvases"):
             self._scrollable_canvases = []
         self._scrollable_canvases.append(canvas)
@@ -10067,7 +10093,6 @@ class App(tk.Tk):
         header.columnconfigure(0, weight=1, uniform="section")
         header.columnconfigure(1, weight=1, uniform="section")
         body = ttk.Frame(group)
-        body.pack(fill=tk.X)
         return group, header, body
 
     def _make_collapsible_section(self, group, title: str, *, visible: bool = False):
@@ -10080,19 +10105,27 @@ class App(tk.Tk):
         def refresh():
             toggle_btn.configure(text=("▾ " if state["visible"] else "▸ ") + title)
             if state["visible"]:
+                if not container.winfo_manager():
+                    container.pack(fill=tk.X)
                 body.pack(fill=tk.X, pady=(4, 0))
             else:
                 body.pack_forget()
+                if not container.pack_slaves():
+                    container.pack_forget()
 
         def toggle():
             state["visible"] = not state["visible"]
             refresh()
+            self.adjust_log_heights()
+            if state["visible"]:
+                self.after(200, lambda: self._reveal_settings_section(body))
 
         toggle_btn = ttk.Button(header, text="", command=toggle, style="Section.TButton")
         toggle_btn.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=(0, 3) if idx % 2 == 0 else (3, 0), pady=(2, 0))
         if not hasattr(self, "_section_buttons"):
             self._section_buttons = {}
         self._section_buttons[(header, title)] = toggle_btn
+        toggle_btn._section_body = body
         refresh()
         return body, toggle
 
@@ -10106,6 +10139,7 @@ class App(tk.Tk):
         self._pages[tab_index].grid(row=0, column=0, sticky="nsew")
         self._nav_buttons[tab_index].configure(style="Selected.Nav.TButton")
         self._selected_page = tab_index
+        self.adjust_log_heights()
 
     def _find_scroll_canvas_under_pointer(self):
         """Возвращает прокручиваемый canvas той вкладки/области, над которой сейчас курсор."""
@@ -10350,10 +10384,7 @@ class App(tk.Tk):
         hint_var = tk.StringVar(value="")
         hint_label = ttk.Label(row, textvariable=hint_var, foreground="#555555", wraplength=400)
         hint_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
-        def fit_hint(event):
-            available = event.width - segment.winfo_reqwidth() - row.winfo_children()[0].winfo_reqwidth() - 24
-            hint_label.configure(wraplength=max(140, available))
-        row.bind("<Configure>", fit_hint, add="+")
+        # A fixed text wrap avoids circular requested-width changes during resizing.
         setattr(self, prefix + "_hint_var", hint_var)
         setattr(self, prefix + "_hint_label", hint_label)
         (self._refresh_snt_transport_ui if snt else self._refresh_oss_transport_ui)()
@@ -10614,31 +10645,20 @@ class App(tk.Tk):
         title = ttk.Label(frm, text="ОСС / МКД — парсинг", font=("Segoe UI", 18, "bold"))
         title.pack(anchor="w", pady=(0, 4))
         self._build_oss_transport_switch(frm)
-        ttk.Label(
-            frm,
-            text="Квартиры, помещения и машино-места.",
-            wraplength=1040,
-            foreground="#555555",
-        ).pack(anchor="w", pady=(0, 4))
-
         profile_bar = ttk.LabelFrame(frm, text="Профиль", padding=(6, 3))
         profile_bar.pack(fill=tk.X, pady=(0, 4))
 
-        profile_row1 = ttk.Frame(profile_bar)
-        profile_row1.pack(fill=tk.X, pady=(0, 2))
-        ttk.Label(profile_row1, text="Профиль:").pack(side=tk.LEFT, padx=(0, 6))
+        profile_row = ttk.Frame(profile_bar)
+        profile_row.pack(fill=tk.X)
         self.profile_var = tk.StringVar(value="")
-        self.profile_combo = ttk.Combobox(profile_row1, textvariable=self.profile_var, width=30, state="readonly")
-        self.profile_combo.pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(profile_row1, text="Загрузить", command=self.load_profile).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(profile_row1, text="Сохранить как…", command=self.save_profile).pack(side=tk.LEFT, padx=(0, 6))
-
-        profile_row2 = ttk.Frame(profile_bar)
-        profile_row2.pack(fill=tk.X)
-        ttk.Button(profile_row2, text="Обновить список", command=self.refresh_profiles).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(profile_row2, text="Удалить", command=self.delete_profile).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(profile_row2, text="Открыть папку профилей", command=self.open_profiles_folder).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(profile_row2, text="Открыть папку прогресса", command=self.open_state_folder).pack(side=tk.LEFT)
+        self.profile_combo = ttk.Combobox(profile_row, textvariable=self.profile_var, width=22, state="readonly")
+        self.profile_combo.pack(side=tk.LEFT, padx=(0, 6))
+        for caption, command in (
+            ("Загрузить", self.load_profile), ("Сохранить как…", self.save_profile),
+            ("Обновить", self.refresh_profiles), ("Удалить", self.delete_profile),
+            ("Папка профилей", self.open_profiles_folder), ("Папка прогресса", self.open_state_folder),
+        ):
+            ttk.Button(profile_row, text=caption, command=command).pack(side=tk.LEFT, padx=(0, 4))
         self.refresh_profiles()
 
         main_box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
@@ -10684,7 +10704,7 @@ class App(tk.Tk):
         self.oss_format_combo.grid(row=0, column=2, sticky="w")
 
         self.parser_mode_hint_var = tk.StringVar(value="")
-        ttk.Label(main_grid, textvariable=self.parser_mode_hint_var, foreground="#555555", wraplength=820).grid(row=8, column=1, columnspan=3, sticky="w", pady=(0, 4))
+        ttk.Label(main_grid, textvariable=self.parser_mode_hint_var, foreground="#555555", wraplength=580).grid(row=8, column=1, columnspan=3, sticky="w", pady=(0, 4))
         self.parser_mode_var.trace_add("write", self._refresh_oss_mode_ui)
 
 
@@ -10694,6 +10714,7 @@ class App(tk.Tk):
         cad_queue_box.pack(fill=tk.X, pady=(0, 8))
         cad_queue_grid = ttk.Frame(cad_queue_box)
         cad_queue_grid.pack(fill=tk.X)
+        cad_queue_grid.columnconfigure(1, weight=1)
 
         ttk.Label(cad_queue_grid, text="Файл списка КН").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
         cad_queue_var = self.vars.get("cadastral_queue_file_path")
@@ -10701,22 +10722,24 @@ class App(tk.Tk):
             cad_queue_var = tk.StringVar(value=str(self.cfg.get("cadastral_queue_file_path", "")))
             self.vars["cadastral_queue_file_path"] = cad_queue_var
         self.cadastral_queue_file_entry = ttk.Entry(cad_queue_grid, textvariable=cad_queue_var, width=56)
-        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="w", pady=4)
+        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="ew", pady=4)
         self.bind_editable_widget(self.cadastral_queue_file_entry)
         ttk.Button(cad_queue_grid, text="Выбрать…", command=lambda: self._browse("cadastral_queue_file_path", "file")).grid(row=0, column=2, sticky="w", padx=(6, 6), pady=4)
-        ttk.Button(cad_queue_grid, text="Проверить файл списка КН", command=self.preview_cadastral_queue_file).grid(row=0, column=3, sticky="w", padx=(0, 6), pady=4)
-        self.cad_queue_mode_button = ttk.Button(cad_queue_grid, text="Включить режим списка КН", command=self.enable_cadastral_queue_mode_from_ui)
-        self.cad_queue_mode_button.grid(row=0, column=4, sticky="w", padx=(0, 6), pady=4)
-        self.cad_queue_disable_button = ttk.Button(cad_queue_grid, text="Выключить режим КН", command=self.disable_cadastral_queue_mode_from_ui)
-        self.cad_queue_disable_button.grid(row=0, column=5, sticky="w", pady=4)
+        cad_queue_actions = ttk.Frame(cad_queue_grid)
+        cad_queue_actions.grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 3))
+        ttk.Button(cad_queue_actions, text="Проверить файл списка КН", command=self.preview_cadastral_queue_file).pack(side=tk.LEFT, padx=(0, 6))
+        self.cad_queue_mode_button = ttk.Button(cad_queue_actions, text="Включить режим списка КН", command=self.enable_cadastral_queue_mode_from_ui)
+        self.cad_queue_mode_button.pack(side=tk.LEFT, padx=(0, 6))
+        self.cad_queue_disable_button = ttk.Button(cad_queue_actions, text="Выключить режим КН", command=self.disable_cadastral_queue_mode_from_ui)
+        self.cad_queue_disable_button.pack(side=tk.LEFT)
 
         self.cad_queue_status_var = tk.StringVar(value="")
         ttk.Label(
             cad_queue_grid,
             textvariable=self.cad_queue_status_var,
             foreground="#555555",
-            wraplength=900,
-        ).grid(row=1, column=1, columnspan=5, sticky="w", pady=(0, 4))
+            wraplength=740,
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 4))
 
         advanced, _toggle_advanced = self._make_collapsible_section(settings_group, "Расширенные настройки парсинга ОСС", visible=False)
         advanced_grid = ttk.Frame(advanced)
@@ -10728,14 +10751,14 @@ class App(tk.Tk):
         self.search_numbered_check = ttk.Checkbutton(advanced_grid, text="Искать квартиры/помещения по диапазону номеров", variable=self.search_numbered_var)
         self.search_numbered_check.grid(row=0, column=0, sticky="w", pady=2)
         self.try_variants_var = tk.BooleanVar(value=bool(self.cfg.get("try_address_variants", False)))
-        self.try_variants_check = ttk.Checkbutton(advanced_grid, text="Пробовать варианты номера: кв / квартира / пом. / помещение / №", variable=self.try_variants_var)
+        self.try_variants_check = ttk.Checkbutton(advanced_grid, text="Пробовать варианты номера (кв / квартира / пом. / помещение / №)", variable=self.try_variants_var)
         self.try_variants_check.grid(row=1, column=0, sticky="w", pady=2)
         self.strict_street_var = tk.BooleanVar(value=bool(self.cfg.get("strict_street_match", False)))
         ttk.Checkbutton(advanced_grid, text="Строго совпадать улице (не смешивать похожие названия)", variable=self.strict_street_var).grid(row=2, column=0, sticky="w", pady=2)
         self.strict_house_var = tk.BooleanVar(value=bool(self.cfg.get("strict_house_match", True)))
         ttk.Checkbutton(advanced_grid, text="Строго совпадать номеру дома", variable=self.strict_house_var).grid(row=3, column=0, sticky="w", pady=2)
         self.include_unnumbered_var = tk.BooleanVar(value=bool(self.cfg.get("include_unnumbered_house_objects", False)))
-        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Поиск помещений без номеров: голый адрес дома после диапазона", variable=self.include_unnumbered_var)
+        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Искать помещения без номеров (адрес дома после диапазона)", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
@@ -10778,8 +10801,8 @@ class App(tk.Tk):
             ("Страниц при поиске без номера", "unnumbered_max_pages"),
         ]
         for idx, (label, key) in enumerate(option_fields):
-            row = idx // 4
-            col = (idx % 4) * 2
+            row = idx // 2
+            col = (idx % 2) * 2
             ttk.Label(speed_grid, text=label).grid(row=row, column=col, padx=(0, 4), pady=3, sticky="w")
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.vars[key] = var
@@ -10808,7 +10831,7 @@ class App(tk.Tk):
         self._refresh_oss_mode_ui()
 
         buttons = ttk.Frame(frm)
-        buttons.pack(fill=tk.X, pady=12)
+        buttons.pack(fill=tk.X, pady=(6, 2))
 
         row2 = ttk.Frame(buttons)
         row2.pack(fill=tk.X, pady=(0, 5))
@@ -10816,21 +10839,18 @@ class App(tk.Tk):
         ttk.Button(row2, text="Предпросмотр", command=self.show_preview).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(row2, text="Проверить Excel", command=self.validate_excel_from_ui).pack(side=tk.LEFT, padx=(0, 8))
 
-        row3 = ttk.Frame(buttons)
-        row3.pack(fill=tk.X)
-        ttk.Button(row3, text="Сбросить прогресс", command=self.reset_progress_from_ui).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(row3, text="Обновить путь прогресса", command=self.update_progress_label).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(row3, text="Открыть папку результата", command=self.open_output_folder).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(row2, text="Сбросить прогресс", command=self.reset_progress_from_ui).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row2, text="Обновить путь прогресса", command=self.update_progress_label).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row2, text="Папка результата", command=self.open_output_folder).pack(side=tk.LEFT)
 
         note = ttk.Label(
             frm,
             text=(
-                "Логин, пароль и SMS-код вводятся только в открытом браузере. "
-                "Если появится капча — введите её вручную в браузере и нажмите продолжение."
+                "Логин, пароль, SMS и капча — только в браузере. После входа/капчи нажмите «Продолжить»."
             ),
             foreground="#555555",
         )
-        note.pack(anchor="w", pady=(0, 6))
+        note.pack(anchor="w", pady=(0, 3))
 
         footer = self._page_footers[frm]
         self._build_parser_action_bar(footer, "", "Старт", self.start_worker)
@@ -10849,23 +10869,65 @@ class App(tk.Tk):
         self._select_tab(0)
         self.log("Готово. Проверьте настройки и нажмите «Старт».")
 
-    def _compact_log_height(self) -> int:
-        return max(3, min(5, int((self.winfo_height() - 480) / 90)))
-
     def adjust_log_heights(self, _event=None) -> None:
-        """Сжимает окна логов по высоте при уменьшении окна программы."""
-        try:
-            h = self._compact_log_height()
-            for name in ("log_text", "snt_log_text", "gsk_log_text"):
-                widget = getattr(self, name, None)
-                if widget is not None:
-                    height = 12 if getattr(widget, "_expanded_log", False) else h
-                    if int(widget.cget("height")) != height:
-                        widget.configure(height=height)
-            if hasattr(self, "match_log"):
-                self.match_log.configure(height=max(6, min(14, h)))
-        except Exception:
-            pass
+        """Coalesce resize events; allocate spare height to the parser log."""
+        if _event is not None and _event.widget is not self and not any(
+            _event.widget is layout[0] for layout in self._parser_layouts.values()
+        ):
+            return
+        if getattr(self, "_log_layout_pending", False):
+            return
+        self._log_layout_pending = True
+        # Wait until Tk has propagated requested sizes; an idle callback can
+        # see stale geometry and oscillate while the text widget is resizing.
+        self.after(40, self._fit_parser_logs)
+
+    def _fit_parser_logs(self) -> None:
+        self._log_layout_pending = False
+        for content, (outer, canvas, footer, horizontal) in self._parser_layouts.items():
+            widget = self._parser_logs.get(footer)
+            if widget is None or not outer.winfo_ismapped() or outer.winfo_height() <= 1:
+                continue
+            line = int(widget.tk.call("font", "metrics", widget.cget("font"), "-linespace"))
+            minimum = 3 if outer.winfo_height() < 740 else 5
+            if int(widget.cget("height")) != minimum:
+                widget.configure(height=minimum)
+                # Recalculate after the footer's requested size has propagated.
+                self.adjust_log_heights()
+                continue
+            hbar = horizontal.winfo_reqheight() if horizontal.winfo_manager() else 0
+            # The footer expands into all unused space. Its requested height is only
+            # the minimum; do not derive it from its actual expanded geometry.
+            viewport = canvas.master
+            reserve = footer.winfo_reqheight() + 2
+            limit = max(1, outer.winfo_height() - reserve)
+            target = min(content.winfo_reqheight() + hbar, limit)
+            if widget._expanded_log:
+                target = min(target, max(220, limit - (12 - minimum) * line))
+            target = max(1, target)
+            if int(viewport.cget("height")) != target:
+                viewport.configure(height=target)
+        if hasattr(self, "match_log"):
+            height = max(6, min(14, (self.winfo_height() - 480) // 45))
+            if int(self.match_log.cget("height")) != height:
+                self.match_log.configure(height=height)
+
+    def _reveal_settings_section(self, body) -> None:
+        """Reveal a newly opened block, scrolling only when it would be cut off."""
+        content = body
+        while content is not None and content not in self._parser_layouts:
+            content = getattr(content, "master", None)
+        if content is None or not body.winfo_ismapped():
+            return
+        _, canvas, _, _ = self._parser_layouts[content]
+        view_top = canvas.canvasy(0)
+        top = view_top + body.winfo_rooty() - canvas.winfo_rooty()
+        bottom = top + max(body.winfo_height(), body.winfo_reqheight())
+        height = canvas.winfo_height()
+        if top < view_top or bottom > view_top + height - 4:
+            target = max(0, min(top - 6, bottom - height + 6))
+            extent = max(content.winfo_reqheight(), height)
+            canvas.yview_moveto(target / max(1, extent))
 
     def _build_about_ui(self, frm: ttk.Frame) -> None:
         title = ttk.Label(frm, text="Парсер Росреестра", font=("Segoe UI", 18, "bold"))
@@ -11577,12 +11639,12 @@ class App(tk.Tk):
         self.snt_write_not_found_var = tk.BooleanVar(value=bool(self.cfg.get("snt_write_not_found", True)))
         ttk.Checkbutton(checks, text="Добавлять не найденные участки в основной файл", variable=self.snt_write_not_found_var).grid(row=4, column=0, sticky="w", pady=2)
         self.snt_try_address_variants_var = tk.BooleanVar(value=bool(self.cfg.get("snt_try_address_variants", False)))
-        ttk.Checkbutton(checks, text="Расширенный поиск СНТ — пробовать много вариантов адреса (медленно)", variable=self.snt_try_address_variants_var).grid(row=5, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(checks, text="Расширенный поиск СНТ: варианты адреса (медленно)", variable=self.snt_try_address_variants_var).grid(row=5, column=0, sticky="w", pady=2)
 
         self.snt_auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("snt_auto_output_filename", True)))
         ttk.Checkbutton(checks, text="Автоимя итогового файла по городу и названию СНТ", variable=self.snt_auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
         self.snt_append_existing_var = tk.BooleanVar(value=bool(self.cfg.get("snt_append_existing", True)))
-        ttk.Checkbutton(checks, text="Дозаписывать в выбранный итоговый файл, если он уже есть", variable=self.snt_append_existing_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
+        ttk.Checkbutton(checks, text="Дозаписывать в существующий итоговый файл", variable=self.snt_append_existing_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
         self.snt_resume_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("snt_resume_enabled", True)))
         ttk.Checkbutton(checks, text="Продолжение с места", variable=self.snt_resume_enabled_var).grid(row=2, column=1, sticky="w", padx=(30, 0), pady=2)
         self.snt_skip_done_units_var = tk.BooleanVar(value=bool(self.cfg.get("snt_skip_done_units", True)))
@@ -11619,8 +11681,8 @@ class App(tk.Tk):
             ("Повторов после ограничения", "rate_limit_retry_count"),
         ]
         for idx, (label, key) in enumerate(snt_speed_fields):
-            row = idx // 3
-            col = (idx % 3) * 2
+            row = idx // 2
+            col = (idx % 2) * 2
             ttk.Label(speed_grid, text=label).grid(row=row, column=col, padx=(0, 4), pady=3, sticky="w")
             var = tk.StringVar(value=str(self.cfg.get("snt_" + key, self.cfg.get(key, ""))))
             self.snt_vars[key] = var
@@ -11647,16 +11709,14 @@ class App(tk.Tk):
         self._refresh_snt_transport_ui()
 
         buttons = ttk.Frame(frm)
-        buttons.pack(fill=tk.X, pady=12)
+        buttons.pack(fill=tk.X, pady=(6, 2))
         row2 = ttk.Frame(buttons)
         row2.pack(fill=tk.X, pady=(0, 5))
         ttk.Button(row2, text="Сохранить настройки СНТ", command=self.save_snt_settings).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(row2, text="Перепроверить не найденные", command=self.start_snt_recheck_not_found).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(row2, text="Открыть папку результата", command=self.open_snt_output_folder).pack(side=tk.LEFT, padx=(0, 8))
 
-        row3 = ttk.Frame(buttons)
-        row3.pack(fill=tk.X)
-        ttk.Button(row3, text="Сбросить прогресс СНТ", command=self.reset_snt_progress_from_ui).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(row2, text="Сбросить прогресс СНТ", command=self.reset_snt_progress_from_ui).pack(side=tk.LEFT)
 
         footer = self._page_footers[frm]
         self._build_parser_action_bar(footer, "snt_", "Старт СНТ", self.start_snt_worker)
@@ -11666,7 +11726,7 @@ class App(tk.Tk):
     def _build_gsk_ui(self, frm: ttk.Frame) -> None:
         ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 18, "bold")).pack(anchor="w", pady=(0, 8))
         ttk.Label(frm, text="Тихий API (экспериментальный): земельные участки и гаражи, зарегистрированные как здания/ОКС. Помещения пока фиксируются в спорных результатах. Настройки и прогресс независимы от СНТ.",
-                  wraplength=950, foreground="#555555").pack(anchor="w", pady=(0, 4))
+                  wraplength=740, foreground="#555555").pack(anchor="w", pady=(0, 4))
         saved = self.cfg.get("gsk_settings")
         saved = saved if isinstance(saved, dict) else {}
         self.gsk_vars = {}
@@ -11689,8 +11749,8 @@ class App(tk.Tk):
             self.gsk_vars[key] = tk.StringVar(value=str(saved.get(key, default)))
             self._add_labeled_entry(box, row, label, key, var_map=self.gsk_vars)
         ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=6, column=2, padx=6)
-        opts = ttk.LabelFrame(frm, text="Настройки поиска", padding=8)
-        opts.pack(fill=tk.X, pady=(0, 8))
+        opts = ttk.LabelFrame(frm, text="Настройки поиска", padding=(6, 4))
+        opts.pack(fill=tk.X, pady=(0, 6))
         self.gsk_checks = {}
         for idx, (key, label, default) in enumerate((
             ("range", "Перебирать номера по диапазону", True),
@@ -12746,11 +12806,12 @@ class App(tk.Tk):
             ("Очистить лог", lambda: self.clear_log(widget)),
         )
         widget._expanded_log = False
+        self._parser_logs[parent] = widget
 
         def toggle_log_height():
             widget._expanded_log = not widget._expanded_log
-            expand_button.configure(text="Свернуть лог" if widget._expanded_log else "Развернуть лог")
-            widget.configure(height=12 if widget._expanded_log else self._compact_log_height())
+            expand_button.configure(text="Авторазмер лога" if widget._expanded_log else "Развернуть лог")
+            self.adjust_log_heights()
 
         expand_button = ttk.Button(toolbar, text="Развернуть лог", command=toggle_log_height)
         expand_button.pack(side=tk.RIGHT)
