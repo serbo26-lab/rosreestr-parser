@@ -10222,20 +10222,20 @@ class App(tk.Tk):
         subtitle = ttk.Label(
             frm,
             text="Выберите задачу. Программа откроет нужную вкладку, а подробные настройки можно менять только при необходимости.",
-            wraplength=1040,
+            wraplength=760,
             foreground="#555555",
         )
         subtitle.pack(anchor="w", pady=(0, 14))
 
         cards = ttk.Frame(frm)
         cards.pack(fill=tk.X)
-        cards.columnconfigure(0, weight=1)
-        cards.columnconfigure(1, weight=1)
+        cards.columnconfigure(0, weight=1, uniform="home_card")
+        cards.columnconfigure(1, weight=1, uniform="home_card")
 
         def card(row: int, col: int, title_text: str, body_text: str, open_text: str, tab_index: int, wiki_index: int | None = None) -> None:
             box = ttk.LabelFrame(cards, text=title_text, padding=(12, 10))
             box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0), pady=(0, 10))
-            ttk.Label(box, text=body_text, wraplength=480, justify="left").pack(anchor="w", pady=(0, 10))
+            ttk.Label(box, text=body_text, wraplength=350, justify="left").pack(anchor="w", pady=(0, 10))
             btns = ttk.Frame(box)
             btns.pack(fill=tk.X)
             ttk.Button(btns, text=open_text, command=lambda: self._select_tab(tab_index)).pack(side=tk.LEFT, padx=(0, 8))
@@ -10252,7 +10252,7 @@ class App(tk.Tk):
              "Для земельных участков СНТ/ДНТ/СТ/ДСК. По умолчанию используется быстрый поиск, сложные случаи можно перепроверить отдельно.",
              "Открыть парсинг СНТ", 4, 6)
         card(1, 1, "СНТ — актуализировать рабочий реестр",
-             "Обновляет старый рабочий реестр по свежему итоговый файлу и сохраняет пользовательские колонки.",
+             "Обновляет старый рабочий реестр по свежему итоговому файлу и сохраняет пользовательские колонки.",
              "Открыть актуализацию СНТ", 5, 6)
         card(2, 0, "ГСК — собрать гаражи и землю",
              "Экспериментальный тихий режим для гаражных кооперативов.",
@@ -10971,21 +10971,21 @@ class App(tk.Tk):
         update_frame.pack(fill=tk.X, pady=(0, 10))
 
         self.update_status_var = tk.StringVar(value=f"Текущая версия: {APP_TITLE}")
-        ttk.Label(update_frame, textvariable=self.update_status_var, wraplength=900, justify="left").grid(row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8))
+        ttk.Label(update_frame, textvariable=self.update_status_var, wraplength=760, justify="left").grid(row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8))
 
         ttk.Button(update_frame, text="Проверить обновление", command=self.check_update).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Скачать и установить обновление", command=self.download_and_install_update).grid(row=1, column=1, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть репозиторий", command=self.open_repository_url).grid(row=1, column=2, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть страницу релиза", command=self.open_release_url).grid(row=1, column=3, sticky="w", padx=(0, 8), pady=2)
-        ttk.Button(update_frame, text="Открыть config.json", command=self.open_config_file).grid(row=1, column=4, sticky="e", pady=2)
+        ttk.Button(update_frame, text="Открыть config.json", command=self.open_config_file).grid(row=2, column=0, sticky="w", pady=2)
 
         repo_url = str(self.cfg.get("repository_url") or "").strip()
         manifest_url = str(self.cfg.get("update_manifest_url") or "").strip()
 
         repo_text = repo_url or "не задано"
         manifest_text = manifest_url or "не задано"
-        ttk.Label(update_frame, text=f"Репозиторий: {repo_text}", wraplength=900).grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
-        ttk.Label(update_frame, text=f"Manifest обновлений: {manifest_text}", wraplength=900).grid(row=4, column=0, columnspan=5, sticky="ew", pady=2)
+        ttk.Label(update_frame, text=f"Репозиторий: {repo_text}", wraplength=760).grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
+        ttk.Label(update_frame, text=f"Manifest обновлений: {manifest_text}", wraplength=760).grid(row=4, column=0, columnspan=5, sticky="ew", pady=2)
         update_frame.columnconfigure(3, weight=1)
 
         self.last_update_info: dict[str, Any] = {}
@@ -12103,7 +12103,7 @@ class App(tk.Tk):
         info = ttk.Label(
             frm,
             text="Берёт старый рабочий реестр СНТ и новый result после парсинга. Обновляет поля Росреестра, переносит пользовательские колонки и не удаляет ручные данные.",
-            wraplength=1000,
+            wraplength=760,
         )
         info.pack(anchor="w", pady=(0, 10))
 
@@ -12115,7 +12115,7 @@ class App(tk.Tk):
             ttk.Label(grid, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.snt_update_vars[key] = var
-            entry = ttk.Entry(grid, textvariable=var, width=82)
+            entry = ttk.Entry(grid, textvariable=var, width=32)
             entry.grid(row=row, column=1, sticky="ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
@@ -12147,7 +12147,7 @@ class App(tk.Tk):
 
         log_frame = ttk.LabelFrame(frm, text="Лог актуализации СНТ", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
-        self.snt_update_log = tk.Text(log_frame, height=16, wrap="word", font=("Consolas", 10), undo=False)
+        self.snt_update_log = tk.Text(log_frame, height=12, wrap="word", font=("Consolas", 10), undo=False)
         scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.snt_update_log.yview)
         self.snt_update_log.configure(yscrollcommand=scroll.set)
         self.snt_update_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -12272,7 +12272,7 @@ class App(tk.Tk):
             ttk.Label(grid, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.match_vars[key] = var
-            entry = ttk.Entry(grid, textvariable=var, width=80)
+            entry = ttk.Entry(grid, textvariable=var, width=32)
             entry.grid(row=row, column=1, sticky="ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
@@ -12296,14 +12296,14 @@ class App(tk.Tk):
         self.match_allow_contracts_var = tk.BooleanVar(value=bool(self.cfg.get("match_allow_contracts_for_empty_right", True)))
         ttk.Checkbutton(
             opts,
-            text="Если в новом реестре номер права '.', сопоставлять старые договоры приватизации/дарения/мены по номеру помещения",
+            text="Если номер права '.', сопоставлять договоры приватизации/дарения/мены по номеру помещения",
             variable=self.match_allow_contracts_var,
         ).pack(anchor="w")
 
         self.match_expand_empty_var = tk.BooleanVar(value=bool(self.cfg.get("match_expand_empty_right_rows", True)))
         ttk.Checkbutton(
             opts,
-            text="Разворачивать одну строку с '.' в несколько строк, если в старом реестре несколько старых договоров/собственников",
+            text="Разворачивать строку с '.', если в старом реестре несколько договоров/собственников",
             variable=self.match_expand_empty_var,
         ).pack(anchor="w")
 
@@ -12345,7 +12345,7 @@ class App(tk.Tk):
             "Если в новом реестре номер права '.', можно сопоставлять старые договоры по номеру помещения. "
             "Спорные случаи пишутся в отдельные листы итогового файла."
         )
-        ttk.Label(frm, text=help_text, foreground="#555555", wraplength=950).pack(anchor="w", pady=(8, 10))
+        ttk.Label(frm, text=help_text, foreground="#555555", wraplength=760).pack(anchor="w", pady=(8, 10))
 
         self.match_log = tk.Text(frm, height=10, wrap="word", font=("Consolas", 10))
         self.match_log.pack(fill=tk.BOTH, expand=True)
