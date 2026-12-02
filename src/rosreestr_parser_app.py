@@ -364,6 +364,7 @@ class ObjectInfo:
     raw_text: str = ""
     from_quiet_api: bool = False
     snt_api_fields: dict[str, str] | None = None
+    full_api_data: dict[str, Any] | None = None
 
 
 
@@ -802,7 +803,25 @@ FULL_WIDE_HEADERS = [
     "Комментарий",
 ]
 
+# The original 18 columns remain in their exact order.
+FULL_WIDE_HEADERS += [
+    "Кадастровый квартал", "Дата присвоения КН", "Дата обновления сведений",
+    "Дата снятия с учёта", "Доля собственности", "Признак совместной собственности",
+    "Категория земель", "Вид разрешённого использования", "Код разрешённого использования",
+    "Количество этажей", "Количество подземных этажей", "Материал наружных стен",
+    "Год завершения строительства", "Год ввода в эксплуатацию", "Инвентарные номера",
+    "Условные номера", "Ранее присвоенные кадастровые номера", "Иные ранее присвоенные номера",
+    "Родительский кадастровый номер", "Дочерние кадастровые номера", "Количество обременений",
+]
 FULL_WIDE_WIDTHS = {1: 18, 2: 55, 3: 18, 4: 24, 5: 22, 6: 18, 7: 70, 8: 16, 9: 35, 10: 12, 11: 20, 12: 24, 13: 24, 14: 24, 15: 35, 16: 30, 17: 18, 18: 55}
+FULL_WIDE_WIDTHS.update({i: (40 if i in (25, 26, 30, 32, 33, 34, 35, 36, 37, 38) else 25) for i in range(19, 40)})
+FULL_DETAIL_SHEETS = {
+    "Обременения": ["Кадастровый номер", "Адрес", "№ записи", "Вид обременения", "Код", "Номер регистрации", "Дата начала", "Дата обременения", "Связанное право", "Исходное описание", "Источник"],
+    "Ранее присвоенные номера": ["Кадастровый номер", "Адрес", "№ записи", "Вид номера", "Номер", "Источник"],
+    "Характеристики объектов": ["Кадастровый номер", "Адрес", "№ записи", "Код", "Характеристика", "Значение", "Код единицы", "Единица измерения", "Источник"],
+}
+FULL_RESULT_SHEETS = {"Полные сведения", "Все сведения карточки", *FULL_DETAIL_SHEETS}
+
 
 
 def workbook_copy(wb):
@@ -2151,6 +2170,9 @@ FULL_INFO_LABELS = [
     "Год завершения строительства",
     "Вид, номер и дата государственной регистрации права",
     "Ограничение прав и обременение объекта недвижимости",
+    "Кадастровый квартал", "Дата снятия с учета", "Дата снятия с учёта",
+    "Дата прекращения существования объекта", "Год ввода в эксплуатацию", "Иной номер",
+    "Родительский кадастровый номер", "Дочерние кадастровые номера",
 ]
 
 
@@ -2618,8 +2640,8 @@ def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
         return cfg.get("snt_quiet_api_mode") is True
     return (
         cfg.get("quiet_api_mode") is True
-        and mode in {"oss", "cadastral"}
-        and (mode == "oss" or not cfg.get("include_unnumbered_house_objects", False))
+        and mode in {"oss", "cadastral", "full"}
+        and (mode in {"oss", "full"} or not cfg.get("include_unnumbered_house_objects", False))
         and (mode != "oss" or str(cfg.get("oss_export_format") or "burmistr") == "burmistr")
     )
 
@@ -2737,9 +2759,59 @@ def quiet_unnumbered_address_matches(house: str, address: str, *, strict_street:
                                  strict_street=strict_street, strict_house=strict_house)
 
 
+# Explicit special unit labels are supported only in the full-information scenario.
+FULL_SPECIAL_UNIT_RE = r"(?:машино[\s-]*место|м\s*/\s*м|кладов(?:ая|ка)|кладовое\s+помещение)"
+def full_unit_kind(address: str) -> str:
+    m = re.search(r"(?<![а-яa-z])(" + FULL_SPECIAL_UNIT_RE + r")(?=\s*[.№:\-]*\s*\d|\s*$)", normalize_text(address), re.I)
+    return ("storage" if "клад" in m.group(1) else "parking") if m else ""
+
+
+def full_normalize_unit_address(address: str) -> str:
+    return re.sub(r"(?i)(?<![а-яa-z])" + FULL_SPECIAL_UNIT_RE + r"(?=\s*[.№:\-]*\s*\d|\s*$)", "пом", address)
+
+
+def full_numbered_address_matches(search: str, result: str, flat: str, *, strict_street: bool, strict_house: bool) -> bool:
+    q_kind, r_kind = full_unit_kind(search), full_unit_kind(result)
+    if q_kind and q_kind != r_kind:
+        return False
+    if r_kind and not q_kind and has_apartment_marker(search):
+        return False
+    return address_matches(full_normalize_unit_address(search), full_normalize_unit_address(result), flat,
+                           strict_street=strict_street, strict_house=strict_house, allow_unit_without_marker=False)
+
+
+def full_house_address(prefix: str) -> str:
+    return house_address_from_prefix(full_normalize_unit_address(prefix))
+
+
+def full_search_addresses(prefix: str, flat: str, *, enabled: bool) -> list[str]:
+    if full_unit_kind(prefix):
+        prefix = prefix.rstrip(" ,.")
+        return [f"{prefix} {flat}", f"{prefix} №{flat}", f"{prefix} № {flat}"] if enabled else [f"{prefix} {flat}"]
+    return build_search_addresses(prefix, flat, enabled=enabled)
+
+
+def full_api_right(record: Any) -> RightInfo:
+    if not isinstance(record, dict):
+        raise QuietApiError("API полных сведений: некорректная запись права.")
+    description, code = record.get("rightTypeDesc"), record.get("rightType")
+    if not isinstance(description, str) or not description.strip():
+        if not isinstance(code, str) or not code.strip():
+            raise QuietApiError("API полных сведений: не указан вид права.")
+        description = "Код: " + code
+    number = record.get("rightNumber")
+    if not isinstance(number, str) or not number.strip() or not re.search(r"\d", number):
+        raise QuietApiError("API полных сведений: не подтверждён номер права.")
+    part = record.get("part")
+    if part is not None and not isinstance(part, str):
+        raise QuietApiError("API полных сведений: неизвестный формат доли.")
+    return RightInfo(description.strip(), clean_reg_number(number), quiet_api_date(record.get("rightRegDate")),
+                     api_share=part or "", api_ownership_form=quiet_snt_label(record.get("ownershipType"), QUIET_OWNERSHIP_FORMS))
+
+
 def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
                    search_address: str, *, strict_street: bool, strict_house: bool,
-                   house_only: bool = False) -> ObjectInfo | None:
+                   house_only: bool = False, full: bool = False) -> ObjectInfo | None:
     if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
         raise QuietApiError("API карточки: неизвестная структура ответа.")
     elements = payload["elements"]
@@ -2766,10 +2838,20 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
     if house_only:
         kinds = {"PARCEL": {"002001001000"}, "OKS": {"002001002000", "002001004000", "002001005000"},
                  "FLAT": {"002001003000", "002001009000"}}
-        if str(obj.get("objType")) not in kinds.get(candidate.get("api_type"), set()):
+        expected = kinds.get(candidate.get("api_type"))
+        if (expected is not None and str(obj.get("objType")) not in expected) or (expected is None and not full):
             raise QuietApiError("API без номера: вид объекта не совпадает с выдачей.")
-        if not quiet_unnumbered_address_matches(search_address, address, strict_street=strict_street, strict_house=strict_house, land=candidate.get("api_type") == "PARCEL"):
+        checked_address = full_normalize_unit_address(address) if full else address
+        if not quiet_unnumbered_address_matches(search_address, checked_address, strict_street=strict_street, strict_house=strict_house, land=candidate.get("api_type") == "PARCEL"):
             raise QuietApiError("API без номера: адрес карточки не подтверждает объект дома без номера.")
+    elif full:
+        kinds = {"PARCEL": {"002001001000"}, "OKS": {"002001002000", "002001004000", "002001005000"},
+                 "FLAT": {"002001003000", "002001009000"}}
+        expected = kinds.get(candidate.get("api_type"))
+        if expected is not None and str(obj.get("objType")) not in expected:
+            raise QuietApiError("API полных сведений: тип объекта не совпадает с выдачей.")
+        if not full_numbered_address_matches(search_address, address, flat, strict_street=strict_street, strict_house=strict_house):
+            raise QuietApiError("API полных сведений: адрес или номер помещения не совпадает с заданием.")
     elif not address_matches(search_address, address, flat, strict_street=strict_street,
                              strict_house=strict_house, allow_unit_without_marker=False):
         raise QuietApiError("API карточки: адрес или номер помещения не совпадает с заданием.")
@@ -2778,25 +2860,38 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
         raise QuietApiError("API карточки: список прав отсутствует или неполон.")
     rights = []
     for record in rights_data:
-        right = quiet_api_right(record)
+        right = full_api_right(record) if full else quiet_api_right(record)
         if right is not None:
             rights.append(right)
+    if full:
+        for key in ("oldNumbers", "encumbrances", "mainCharacters"):
+            value = obj.get(key)
+            if value is not None and (not isinstance(value, list) or any(not isinstance(x, dict) for x in value)):
+                raise QuietApiError("API полных сведений: неизвестная структура " + key + ".")
+        for key in ("regDate", "cancelDate", "infoUpdateDate", "cadCostDeterminationDate", "cadCostRegistrationDate"):
+            quiet_api_date(obj.get(key))
+        for item in obj.get("encumbrances") or []:
+            quiet_api_date(item.get("startDate"))
+            quiet_api_date(item.get("encumbranceDate"))
     area = obj.get("area")
     if area not in (None, "") and (type(area) not in (str, int, float) or burmistr_area_number(area) is None):
         raise QuietApiError("API карточки: неизвестный формат или недопустимая площадь.")
     purpose = QUIET_ROOM_PURPOSES.get(str(obj.get("purpose") or ""), "")
-    if house_only and candidate.get("api_type") == "OKS":
+    if (house_only and candidate.get("api_type") == "OKS") or (full and object_type == "Здание"):
         purpose = quiet_snt_label(obj.get("purpose"), QUIET_BUILDING_PURPOSES)
-    elif house_only and candidate.get("api_type") == "PARCEL":
+    elif (house_only and candidate.get("api_type") == "PARCEL") or (full and object_type == "Земельный участок"):
         purpose = quiet_snt_scalar(obj.get("permittedUseByDoc")) or quiet_snt_label(obj.get("landCategory"), QUIET_LAND_CATEGORIES)
+    elif full:
+        purpose = quiet_snt_label(obj.get("purpose"), QUIET_ROOM_PURPOSES)
     return ObjectInfo(
         flat_no=flat, area=str(area) if area not in (None, "") else ".",
         cadastral_number=obj["cadNumber"],
         ownership_form=QUIET_OWNERSHIP_FORMS.get(str(obj.get("ownershipType") or ""), ""),
         address=address, object_type=object_type, status="Актуально" if current else "Погашено",
         purpose=purpose,
-        floor=str(obj.get("levelFloor") or obj.get("floor") or ""),
-        cadastral_cost=str(obj.get("cadCost") or ""), rights=rights, from_quiet_api=True,
+        floor=(quiet_snt_scalar(obj.get("levelFloor")) if full else str(obj.get("levelFloor") or obj.get("floor") or "")),
+        cadastral_cost=(quiet_snt_scalar(obj.get("cadCost")) if full else str(obj.get("cadCost") or "")),
+        rights=rights, from_quiet_api=True, full_api_data=full_card_data(obj) if full else None,
     )
 
 
@@ -5115,6 +5210,236 @@ def snt_building_totals_from_sheet(ws) -> dict[str, int]:
         "Погашенных зданий в итоговый файле": len(redeemed),
     }
 
+
+# ----------------------------- full information export -----------------------------
+# Only real estate card fields are exported. No transport metadata or secrets.
+FULL_CARD_FIELDS = {
+    "cadNumber", "cadQuarter", "status", "objType", "area", "address", "regDate",
+    "rights", "oldNumbers", "cadCost", "cadCostDate", "cadCostDeterminationDate",
+    "cadCostRegistrationDate", "infoUpdateDate", "levelFloor", "purpose", "mainCharacters",
+    "encumbrances", "cancelDate", "landCategory", "permittedUse", "permittedUseByDoc",
+    "floor", "undergroundFloor", "oksWallMaterial", "oksYearBuild", "oksCommisioningYear",
+    "ownershipType", "parentCadNumber", "childCadNumbers", "cadEngFIO", "cadEngPhone", "cadEngCertNumber",
+}
+FULL_ADDRESS_FIELDS = {
+    "addition", "address", "apartment", "apartmentType", "building", "buildingType",
+    "city", "cityType", "district", "fiasGuid", "house", "houseType", "liter", "locality",
+    "localityType", "readableAddress", "region", "sovietVillage", "sovietVillageType",
+    "street", "streetType", "structure", "structureType", "urbanDistrict", "urbanDistrictType",
+}
+FULL_COLLECTION_FIELDS = {
+    "rights": {"ownershipType", "part", "rightNumber", "rightRegDate", "rightType", "rightTypeDesc", "sharedOwnershipType"},
+    "oldNumbers": {"numType", "numValue"},
+    "encumbrances": {"encumbranceDate", "encumbranceNumber", "rightNum", "startDate", "type", "typeDesc"},
+    "mainCharacters": {"code", "description", "unitCode", "unitDescription", "value"},
+}
+FULL_EXCLUDED_FIELDS = {"databaseName", "objectId", "regionKey"}
+FULL_PRIVATE_KEY_RE = re.compile(r"token|cookie|secret|password|authorization|credential|session|passport|snils|inn|email|owner|person|holder|phone|fio", re.I)
+FULL_PROPERTY_KEY_RE = re.compile(r"^(?:cad(?:Number|Quarter|Cost|Price|Date|Value)|land|oks|building|room|property|area|floor|purpose|address|parentCad|childCad|regDate|cancelDate|infoUpdate|mainCharacter|permittedUse|construction|commission|wall|restriction|encumbrance|right(?:Type|Number|RegDate|Num)|num(?:Type|Value)|unit(?:Code|Description)|description|code|value|date|number|type|size|height|length|volume|depth|year)", re.I)
+
+
+def full_property_key(key: str) -> bool:
+    return key not in FULL_EXCLUDED_FIELDS and not FULL_PRIVATE_KEY_RE.search(key) and bool(FULL_PROPERTY_KEY_RE.match(key))
+
+
+def full_card_data(obj: dict[str, Any]) -> dict[str, Any]:
+    """Keep known real estate fields and recognizable new property fields."""
+    def clean(value: Any, allowed: set[str] | None = None) -> Any:
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()
+                    if isinstance(k, str) and ((allowed is not None and k in allowed) or full_property_key(k))}
+        if isinstance(value, list):
+            return [clean(v, allowed) for v in value]
+        if value is None or type(value) in (str, bool, int, float):
+            return value
+        raise QuietApiError("API полных сведений: неизвестный формат значения.")
+    result = {}
+    for key, value in obj.items():
+        if key in FULL_CARD_FIELDS or full_property_key(key):
+            allowed = FULL_ADDRESS_FIELDS if key == "address" else FULL_COLLECTION_FIELDS.get(key)
+            result[key] = clean(value, allowed)
+    return result
+
+
+def full_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if type(value) is bool:
+        return "да" if value else "нет"
+    if type(value) in (str, int, float):
+        return str(value).strip()
+    if isinstance(value, list):
+        return "; ".join(full_text(v) for v in value if full_text(v))
+    return ""
+
+
+FULL_API_FIELD_LABELS = {
+    "cadNumber": "Кадастровый номер", "cadQuarter": "Кадастровый квартал",
+    "status": "Статус объекта", "objType": "Вид объекта недвижимости",
+    "area": "Площадь, кв.м", "regDate": "Дата присвоения кадастрового номера",
+    "cancelDate": "Дата снятия с учёта", "infoUpdateDate": "Дата обновления информации",
+    "cadCost": "Кадастровая стоимость (руб)", "cadCostDate": "Дата кадастровой стоимости",
+    "cadCostDeterminationDate": "Дата определения кадастровой стоимости",
+    "cadCostRegistrationDate": "Дата внесения кадастровой стоимости",
+    "levelFloor": "Этаж", "floor": "Количество этажей", "undergroundFloor": "Количество подземных этажей",
+    "purpose": "Назначение", "landCategory": "Категория земель",
+    "permittedUse": "Код разрешённого использования", "permittedUseByDoc": "Вид разрешённого использования",
+    "oksWallMaterial": "Материал наружных стен", "oksYearBuild": "Год завершения строительства",
+    "oksCommisioningYear": "Год ввода в эксплуатацию",
+    "ownershipType": "Форма собственности", "parentCadNumber": "Родительский кадастровый номер",
+    "childCadNumbers": "Дочерний кадастровый номер",
+    "readableAddress": "Адрес (местоположение)", "part": "Доля", "rightTypeDesc": "Вид права",
+    "rightType": "Код права", "rightNumber": "Номер регистрации права",
+    "rightRegDate": "Дата регистрации права", "sharedOwnershipType": "Признак общей собственности API",
+    "numType": "Вид ранее присвоенного номера", "numValue": "Ранее присвоенный номер",
+    "type": "Код обременения", "typeDesc": "Вид обременения", "encumbranceNumber": "Номер обременения",
+    "startDate": "Дата начала обременения", "encumbranceDate": "Дата обременения", "rightNum": "Связанное право",
+    "code": "Код характеристики", "description": "Наименование характеристики",
+    "unitCode": "Код единицы измерения", "unitDescription": "Единица измерения", "value": "Значение характеристики",
+    "cadEngFIO": "ФИО кадастрового инженера", "cadEngPhone": "Телефон кадастрового инженера",
+    "cadEngCertNumber": "Номер аттестата кадастрового инженера",
+}
+FULL_API_DATE_FIELDS = {"regDate", "cancelDate", "infoUpdateDate", "cadCostDate", "cadCostDeterminationDate",
+                        "cadCostRegistrationDate", "rightRegDate", "startDate", "encumbranceDate"}
+
+
+def full_api_display(key: str, value: Any, data: dict[str, Any]) -> str:
+    if key in FULL_API_DATE_FIELDS and type(value) is int:
+        return quiet_api_date(value)
+    if key == "objType":
+        return quiet_snt_label(value, QUIET_OBJECT_TYPES)
+    if key == "status":
+        return {"1": "Актуально", "0": "Погашено"}.get(full_text(value), full_text(value))
+    if key == "ownershipType":
+        return quiet_snt_label(value, QUIET_OWNERSHIP_FORMS)
+    if key == "landCategory":
+        return quiet_snt_label(value, QUIET_LAND_CATEGORIES)
+    if key == "purpose":
+        dictionary = QUIET_BUILDING_PURPOSES if data.get("objType") == "002001002000" else QUIET_ROOM_PURPOSES
+        return quiet_snt_label(value, dictionary)
+    return full_text(value)
+
+
+def full_api_vertical(data: dict[str, Any]) -> list[tuple[str, str, str, int, str, str]]:
+    """One leaf per row, retaining raw code and array index, including zero/false."""
+    rows = []
+    def walk(value: Any, path: str, key: str, root: str) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, path + "." + k, k, root)
+        elif isinstance(value, list):
+            for i, v in enumerate(value, 1):
+                walk(v, f"{path}[{i}]", key, root)
+        elif value is not None and value != "":
+            section = ("Сведения о правах и ограничениях (обременениях)" if root in {"rights", "encumbrances"}
+                       else "Ранее присвоенные номера" if root == "oldNumbers"
+                       else "Сведения о кадастровой стоимости" if root.startswith("cadCost")
+                       else "Кадастровый инженер" if root.startswith("cadEng")
+                       else "Общая информация" if root in {"cadNumber", "cadQuarter", "objType", "status", "regDate", "cancelDate", "infoUpdateDate", "ownershipType"}
+                       else "Характеристики объекта")
+            display = full_api_display(key, value, data)
+            raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            for pos in range(0, max(len(display), len(raw), 1), 30000):
+                rows.append((section, FULL_API_FIELD_LABELS.get(key, key), display[pos:pos+30000],
+                             len(rows) + 1, path, raw[pos:pos+30000]))
+    for key, value in data.items():
+        walk(value, key, key, key)
+    return rows
+
+
+def full_api_export_fields(data: dict[str, Any]) -> tuple[list[Any], list[list[Any]], list[list[Any]], list[list[Any]]]:
+    old = [[i, full_text(r.get("numType")), full_text(r.get("numValue")), "API"]
+           for i, r in enumerate(data.get("oldNumbers") or [], 1)]
+    enc = [[i, full_text(r.get("typeDesc")) or quiet_snt_label(r.get("type"), {}),
+            full_text(r.get("type")), full_text(r.get("encumbranceNumber")),
+            quiet_api_date(r.get("startDate")), quiet_api_date(r.get("encumbranceDate")),
+            full_text(r.get("rightNum")), "", "API"]
+           for i, r in enumerate(data.get("encumbrances") or [], 1)]
+    chars = [[i, full_text(r.get("code")), full_text(r.get("description")), full_text(r.get("value")),
+              full_text(r.get("unitCode")), full_text(r.get("unitDescription")), "API"]
+             for i, r in enumerate(data.get("mainCharacters") or [], 1)]
+    def old_values(kind: str) -> str:
+        return "; ".join(r[2] for r in old if normalize_text(r[1]) == kind and r[2])
+    other = "; ".join(r[2] for r in old if normalize_text(r[1]) not in {"инвентарный номер", "условный номер", "кадастровый номер"} and r[2])
+    extra = [
+        full_text(data.get("cadQuarter")), quiet_api_date(data.get("regDate")),
+        quiet_api_date(data.get("infoUpdateDate")), quiet_api_date(data.get("cancelDate")), "", "",
+        quiet_snt_label(data.get("landCategory"), QUIET_LAND_CATEGORIES), full_text(data.get("permittedUseByDoc")),
+        full_text(data.get("permittedUse")), full_text(data.get("floor")), full_text(data.get("undergroundFloor")),
+        full_text(data.get("oksWallMaterial")), full_text(data.get("oksYearBuild")), full_text(data.get("oksCommisioningYear")),
+        old_values("инвентарный номер"), old_values("условный номер"), old_values("кадастровый номер"), other,
+        full_text(data.get("parentCadNumber")), full_text(data.get("childCadNumbers")),
+        len(enc) if isinstance(data.get("encumbrances"), list) else "",
+    ]
+    return extra, enc, old, chars
+
+
+def full_visible_records(value: str) -> list[tuple[str, str, str]]:
+    """Parse explicit visible registrations; raw blocks remain in the detail sheet."""
+    value = re.sub(r"(?i)\s*\|?\s*вернуться к результатам поиска.*$", "", value).strip(" |")
+    pattern = r"([^№]+?)\s*№\s*([^\s|]+)\s*(?:\|\s*)?от\s*(\d{2}\.\d{2}\.\d{4})"
+    result = []
+    for m in re.finditer(pattern, value, re.I):
+        kind = m.group(1).strip(" |")
+        if kind:
+            result.append((kind, clean_reg_number(m.group(2)), m.group(3)))
+    return result
+
+
+def full_visual_export_fields(info: ObjectInfo, rows: list[tuple[str, str, str, int]]) -> tuple[list[Any], list[RightInfo], list[list[Any]], list[list[Any]], list[list[Any]]]:
+    def field(*labels: str, section: str = "") -> str:
+        keys = {normalize_text(x) for x in labels}
+        for sec, name, value, _ in rows:
+            if normalize_text(name) in keys and (not section or normalize_text(sec) == normalize_text(section)):
+                value = re.sub(r"(?i)\s*\|?\s*вернуться к результатам поиска.*$", "", value).strip(" |")
+                if normalize_text(value) not in {"", ".", "-", "нет данных", "не указано"}:
+                    return value
+        return ""
+    rights_block = field("Вид, номер и дата государственной регистрации права")
+    rights = [RightInfo(kind, number, date) for kind, number, date in full_visible_records(rights_block)]
+    from collections import Counter
+    parsed = Counter((r.reg_number, r.reg_date) for r in rights)
+    for r in info.rights:
+        key = (r.reg_number, r.reg_date)
+        if parsed[key]:
+            parsed[key] -= 1
+        else:
+            rights.append(r)
+    old = []
+    for label in ("Инвентарный номер", "Условный номер", "Кадастровый номер", "Иной номер"):
+        value = field(label, section="Ранее присвоенные номера")
+        for item in value.split(" | ") if value else []:
+            old.append([len(old) + 1, label, item, "Визуальный"])
+    enc_block = field("Ограничение прав и обременение объекта недвижимости")
+    enc = [[i, kind, "", number, date, "", "", "", "Визуальный"]
+           for i, (kind, number, date) in enumerate(full_visible_records(enc_block), 1)]
+    if enc_block and not enc:
+        enc.append([1, "", "", "", "", "", "", enc_block, "Визуальный"])
+    chars = []
+    for label, unit in (("Площадь, кв.м", "кв.м"), ("Назначение", ""), ("Этаж", ""),
+                        ("Количество этажей", ""), ("Количество подземных этажей", ""),
+                        ("Материал наружных стен", ""), ("Год завершения строительства", ""),
+                        ("Год ввода в эксплуатацию", ""), ("Категория земель", ""),
+                        ("Вид разрешенного использования", "")):
+        value = field(label)
+        if value:
+            chars.append([len(chars)+1, "", label, value, "", unit, "Визуальный"])
+    extra = [
+        field("Кадастровый квартал"), field("Дата присвоения кадастрового номера"),
+        field("Дата обновления информации"), field("Дата снятия с учета", "Дата прекращения существования объекта"), "", "",
+        field("Категория земель"), field("Вид разрешенного использования"), "",
+        field("Количество этажей"), field("Количество подземных этажей"), field("Материал наружных стен"),
+        field("Год завершения строительства"), field("Год ввода в эксплуатацию"),
+        field("Инвентарный номер", section="Ранее присвоенные номера"),
+        field("Условный номер", section="Ранее присвоенные номера"),
+        field("Кадастровый номер", section="Ранее присвоенные номера"),
+        field("Иной номер", section="Ранее присвоенные номера"),
+        field("Родительский кадастровый номер"), field("Дочерние кадастровые номера"),
+        len(enc) if enc and all(r[3] for r in enc) else "",
+    ]
+    return extra, rights, enc, old, chars
+
+
 class ExcelOutput:
     def __init__(self, template_path: Path, output_path: Path, log: Callable[[str], None], append_existing: bool = False, export_format: str = "burmistr", *, quiet_unnumbered_atomic: bool = False):
         self.quiet_unnumbered_atomic = quiet_unnumbered_atomic
@@ -5154,6 +5479,21 @@ class ExcelOutput:
             self.full_wide_ws = self._make_sheet("Полные сведения", FULL_WIDE_HEADERS, FULL_WIDE_WIDTHS)
             self._prepare_errors_sheet()
             self._prepare_extra_sheets()
+            # Existing detailed rows from the companion log are kept on resume.
+            for i, header in enumerate(("Путь API", "Исходное значение API"), len(FULL_INFO_HEADERS) + 1):
+                self.full_info_ws.cell(1, i).value = header
+                self.full_info_ws.column_dimensions[self.full_info_ws.cell(1, i).column_letter].width = 45
+            self.full_detail_sheets = {name: self._make_sheet(name, headers) for name, headers in FULL_DETAIL_SHEETS.items()}
+            for ws in [self.full_wide_ws, self.full_info_ws, *self.full_detail_sheets.values()]:
+                ws.auto_filter.ref = ws.dimensions
+            for ws in self.full_detail_sheets.values():
+                for col in range(1, ws.max_column + 1):
+                    ws.column_dimensions[ws.cell(1, col).column_letter].width = 55 if col in (2, 10) else 27
+            self.full_saved_cadastrals = {
+                str(self.full_wide_ws.cell(i, 4).value or "") for i in range(2, self.full_wide_ws.max_row + 1)
+                if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", str(self.full_wide_ws.cell(i, 4).value or ""))
+            }
+            self.wb.active = self.wb.index(self.full_wide_ws)
         elif self.export_format == "snt":
             # СНТ не должен подготавливать листы ОСС/Burmistr.
             # При дозаписи в существующий итоговый файл старые строки сохраняем.
@@ -5489,70 +5829,92 @@ class ExcelOutput:
             reason,
         ])
 
+    def _append_full_row(self, ws, row: list[Any]) -> None:
+        # Remote text must not be interpreted by Excel as a formula.
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        self._append_row(ws, [ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value for value in row])
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+
     def append_full_object_info(self, info: ObjectInfo, search_address: str = "") -> int:
-        """Пишет полный режим в читаемый широкий лист, а технический вертикальный разбор — только в log."""
+        """All content sheets belong to the result workbook, not the technical log."""
+        if info.cadastral_number in self.full_saved_cadastrals:
+            return 0
+        data = info.full_api_data
         raw = info.raw_text or ""
-        cost_date = card_field(raw, "Дата определения") or ""
-        cost_input_date = card_field(raw, "Дата внесения") or ""
-        rights = info.rights or [RightInfo(".", ".", "")]
-
-        if not hasattr(self, "full_wide_ws") or self.full_wide_ws is None:
-            self.full_wide_ws = self._make_sheet("Полные сведения", FULL_WIDE_HEADERS, FULL_WIDE_WIDTHS)
-
-        wide_count = 0
-        for right in rights:
-            self._append_row(self.full_wide_ws, [
-                datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-                search_address,
-                info.flat_no or ".",
-                info.cadastral_number or ".",
-                info.object_type or ".",
-                info.status or ".",
-                info.address or ".",
-                info.area or ".",
-                info.purpose or ".",
-                info.floor or "",
-                info.cadastral_cost or "",
-                cost_date,
-                cost_input_date,
-                info.ownership_form or "",
-                right.right_type or ".",
-                right.reg_number or ".",
-                right.reg_date or "",
-                "Полные сведения по карточке объекта",
-            ])
-            wide_count += 1
-
-        rows = extract_full_info_fields(raw)
-        if not rows:
-            rows = [
-                ("Общая информация", "Вид объекта недвижимости", info.object_type or ".", 1),
-                ("Общая информация", "Статус объекта", info.status or ".", 2),
-                ("Общая информация", "Кадастровый номер", info.cadastral_number or ".", 3),
-                ("Характеристики объекта", "Адрес (местоположение)", info.address or ".", 4),
-                ("Характеристики объекта", "Площадь, кв.м", info.area or ".", 5),
-                ("Характеристики объекта", "Назначение", info.purpose or ".", 6),
-                ("Характеристики объекта", "Этаж", info.floor or ".", 7),
-                ("Сведения о кадастровой стоимости", "Кадастровая стоимость", info.cadastral_cost or ".", 8),
-            ]
-
-        vertical_count = 0
-        for section, field, value, order in rows:
-            self._append_row(self.full_info_ws, [
-                datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-                search_address,
-                info.flat_no or ".",
-                info.cadastral_number or ".",
-                info.address or ".",
-                info.object_type or ".",
-                info.status or ".",
-                section,
-                field,
-                value,
-                order,
-            ])
-            vertical_count += 1
-        return wide_count
+        if data is not None:
+            extra, enc, old, chars = full_api_export_fields(data)
+            rights = info.rights
+            api_rights = data.get("rights") or []
+            if len(api_rights) != len(rights):
+                raise QuietApiError("API полных сведений: число записей прав не совпало.")
+            cost_date = quiet_api_date(data.get("cadCostDeterminationDate"))
+            cost_input_date = quiet_api_date(data.get("cadCostRegistrationDate"))
+            details = full_api_vertical(data)
+        else:
+            visible = extract_full_info_fields(raw)
+            extra, rights, enc, old, chars = full_visual_export_fields(info, visible)
+            api_rights = []
+            cost_date = card_field(raw, "Дата определения") or ""
+            cost_input_date = card_field(raw, "Дата внесения") or ""
+            details = [(*r, "", "") for r in visible]
+            if not details:
+                details = [
+                    ("Общая информация", "Вид объекта недвижимости", info.object_type or ".", 1, "", ""),
+                    ("Общая информация", "Статус объекта", info.status or ".", 2, "", ""),
+                    ("Общая информация", "Кадастровый номер", info.cadastral_number or ".", 3, "", ""),
+                    ("Характеристики объекта", "Адрес (местоположение)", info.address or ".", 4, "", ""),
+                    ("Характеристики объекта", "Площадь, кв.м", info.area or ".", 5, "", ""),
+                    ("Характеристики объекта", "Назначение", info.purpose or ".", 6, "", ""),
+                    ("Характеристики объекта", "Этаж", info.floor or ".", 7, "", ""),
+                    ("Сведения о кадастровой стоимости", "Кадастровая стоимость", info.cadastral_cost or ".", 8, "", ""),
+                ]
+        sheets = [self.full_wide_ws, self.full_info_ws, *self.full_detail_sheets.values()]
+        before = {ws.title: ws.max_row for ws in sheets}
+        now = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+        try:
+            for i, right in enumerate(rights or [RightInfo(".", ".", "")]):
+                extra_row = list(extra)
+                ownership = info.ownership_form or ""
+                if i < len(api_rights):
+                    source = api_rights[i]
+                    ownership = right.api_ownership_form or ownership
+                    extra_row[4] = full_text(source.get("part"))
+                    # The generic sharedOwnershipType flag is not exclusively
+                    # joint ownership; use the explicit right description.
+                    extra_row[5] = "да" if "совмест" in normalize_text(right.right_type) else ""
+                elif "совмест" in normalize_text(right.right_type):
+                    extra_row[5] = "да"
+                self._append_full_row(self.full_wide_ws, [
+                    now, search_address, info.flat_no or ".", info.cadastral_number or ".",
+                    info.object_type or ".", info.status or ".", info.address or ".", info.area or ".",
+                    info.purpose or ".", info.floor or "", info.cadastral_cost or "",
+                    cost_date, cost_input_date, ownership, right.right_type or ".",
+                    right.reg_number or ".", right.reg_date or "",
+                    "Полные сведения по карточке объекта (API)" if data is not None else "Полные сведения по карточке объекта",
+                    *extra_row,
+                ])
+            for sheet, rows in zip(FULL_DETAIL_SHEETS, (enc, old, chars)):
+                ws = self.full_detail_sheets[sheet]
+                for row in rows:
+                    self._append_full_row(ws, [info.cadastral_number, info.address, *row])
+            for section, field, value, order, path, raw_value in details:
+                self._append_full_row(self.full_info_ws, [
+                    now, search_address, info.flat_no or ".", info.cadastral_number or ".",
+                    info.address or ".", info.object_type or ".", info.status or ".",
+                    section, field, value, order, path, raw_value,
+                ])
+            for ws in sheets:
+                ws.auto_filter.ref = ws.dimensions
+        except Exception:
+            for ws in sheets:
+                if ws.max_row > before[ws.title]:
+                    ws.delete_rows(before[ws.title] + 1, ws.max_row - before[ws.title])
+                ws.auto_filter.ref = ws.dimensions
+            raise
+        self.full_saved_cadastrals.add(info.cadastral_number)
+        return len(rights) or 1
 
     def ensure_snt_sheet(self):
         if hasattr(self, "snt_ws") and self.snt_ws is not None:
@@ -5856,12 +6218,12 @@ class ExcelOutput:
         elif self.export_format == "snt":
             result_sheets = {"Земельные участки", "Здания"}
         elif self.export_format == "full":
-            result_sheets = {"Полные сведения"}
+            result_sheets = FULL_RESULT_SHEETS
         else:
             result_sheets = RESULT_SHEETS
         self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result",
-                                                     atomic=(self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) or getattr(self, "quiet_unnumbered_atomic", False),
-                                                     keep_empty_result={"Данные"} if getattr(self, "quiet_unnumbered_atomic", False) else None)
+                                                     atomic=self.export_format == "full" or (self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) or getattr(self, "quiet_unnumbered_atomic", False),
+                                                     keep_empty_result=FULL_RESULT_SHEETS if self.export_format == "full" else {"Данные"} if getattr(self, "quiet_unnumbered_atomic", False) else None)
 
 
 # ----------------------------- Playwright worker -----------------------------
@@ -5989,7 +6351,7 @@ class ParserWorker(threading.Thread):
             state["done_cadastrals"] = sorted(getattr(self, "processed_cadastrals", set()))
             if self.excel:
                 state["output_path"] = str(self.excel.output_path)
-            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
+            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.is_full_info_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
                 fd, filename = tempfile.mkstemp(prefix=".progress-", suffix=".tmp", dir=path.parent)
                 os.close(fd)
                 tmp = Path(filename)
@@ -6003,7 +6365,7 @@ class ParserWorker(threading.Thread):
                     json.dump(state, f, ensure_ascii=False, indent=2)
         except Exception as e:
             self.log(f"Не удалось сохранить прогресс: {e}")
-            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
+            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.is_full_info_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
                 raise QuietApiError("Не удалось сохранить файл прогресса тихого режима.") from None
 
     def mark_unit_done(self, unit_no: str, status: str = "done") -> None:
@@ -6195,6 +6557,8 @@ class ParserWorker(threading.Thread):
 
         self.done_units: set[str] = set(str(x).upper() for x in (self.progress_state.get("done_units", []) if resume_enabled else []))
         self.processed_cadastrals: set[str] = set(str(x) for x in (self.progress_state.get("done_cadastrals", []) if resume_enabled else []))
+        if self.is_full_info_mode() and append_existing:
+            self.processed_cadastrals.update(self.excel.full_saved_cadastrals)
         if resume_enabled:
             self.progress_state.update({
                 "version": APP_TITLE,
@@ -6329,7 +6693,7 @@ class ParserWorker(threading.Thread):
                             self.metrics["Пропущено по прогрессу API"] += 1
                             self.metrics["Осталось номеров API"] -= 1
                         continue
-                    search_addresses = build_search_addresses(address_prefix, str(flat), enabled=try_variants)
+                    search_addresses = (full_search_addresses if self.is_full_info_mode() else build_search_addresses)(address_prefix, str(flat), enabled=try_variants)
                     primary_address = search_addresses[0] if search_addresses else f"{address_prefix} {flat}".strip()
                     self.log(f"[{idx}/{len(unit_queue)}] Ищу помещение {flat}: {primary_address}")
                     if try_variants and len(search_addresses) > 1:
@@ -6657,7 +7021,8 @@ class ParserWorker(threading.Thread):
 
     def process_quiet_unnumbered_house_objects(self) -> None:
         """One house search, sequential verified cards, no DOM pagination."""
-        house = house_address_from_prefix(str(self.cfg.get("address_prefix") or ""))
+        full = self.is_full_info_mode()
+        house = (full_house_address if full else house_address_from_prefix)(str(self.cfg.get("address_prefix") or ""))
         if not house:
             raise QuietApiError("API без номера: не задан адрес дома.")
         if not self.wait_control():
@@ -6665,7 +7030,7 @@ class ParserWorker(threading.Thread):
         # Actual workbook rows are authoritative for this pass, including auxiliary
         # objects written by the numbered pass or before a checkpoint interruption.
         saved = set()
-        for sheet_name in ("Данные", "Здания и участки"):
+        for sheet_name in (("Полные сведения",) if full else ("Данные", "Здания и участки")):
             if sheet_name not in self.excel.wb.sheetnames:
                 continue
             ws = self.excel.wb[sheet_name]
@@ -6688,7 +7053,8 @@ class ParserWorker(threading.Thread):
                 raise StopRequested("Остановка при обработке объектов без номеров")
             cad = row["cad"]
             address = row["text"].removesuffix(" " + cad)
-            if not quiet_unnumbered_address_matches(house, address, strict_street=strict_street, strict_house=strict_house, land=row["api_type"] == "PARCEL"):
+            checked_address = full_normalize_unit_address(address) if full else address
+            if not quiet_unnumbered_address_matches(house, checked_address, strict_street=strict_street, strict_house=strict_house, land=row["api_type"] == "PARCEL"):
                 self.excel.append_search_result(house, ".", cad, row["text"], "Отклонён", "Не объект этого дома без номера")
                 self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
                 continue
@@ -6702,21 +7068,24 @@ class ParserWorker(threading.Thread):
                 self.excel.append_search_result(house, ".", cad, row["text"], "Пропущено", "Погашенный объект")
                 self.metrics["Погашенных"] = self.metrics.get("Погашенных", 0) + 1
                 continue
-            if row["api_type"] not in {"PARCEL", "OKS", "FLAT"}:
+            if not full and row["api_type"] not in {"PARCEL", "OKS", "FLAT"}:
                 self.excel.append_disputed(house, ".", cad, row["text"], "Требуется ручная проверка", "Неизвестный тип объекта без номера", cad)
                 raise QuietApiError("API без номера: неизвестный тип объекта в поиске.")
             self.excel.append_search_result(house, ".", cad, row["text"], "Принят к открытию", "Дом совпал, номера помещения нет")
             payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]})
-            info = quiet_api_card(payload, row, ".", house, strict_street=strict_street, strict_house=strict_house, house_only=True)
+            info = quiet_api_card(payload, row, ".", house, strict_street=strict_street, strict_house=strict_house, house_only=True, full=full)
             if info is None or info.status != "Актуально":
                 raise QuietApiError("API без номера: актуальная карточка не подтверждена.")
             if not self.wait_control():
                 raise StopRequested("Остановка до записи объекта без номера")
             auxiliary = row["api_type"] in {"PARCEL", "OKS"}
-            target = self.excel.aux_ws if auxiliary else self.excel.ws
+            target = self.excel.full_wide_ws if full else self.excel.aux_ws if auxiliary else self.excel.ws
             before = target.max_row
             try:
-                if auxiliary:
+                if full:
+                    self.excel.append_full_object_info(info, search_address=house)
+                    metric = "Полных карточек"
+                elif auxiliary:
                     self.excel.append_building_land(info, source=f"Поиск по голому адресу: {house}")
                     metric = "Зданий/участков"
                 else:
@@ -6744,7 +7113,7 @@ class ParserWorker(threading.Thread):
         assert self.excel is not None
 
         address_prefix = str(self.cfg.get("address_prefix") or "").strip()
-        house_address = house_address_from_prefix(address_prefix)
+        house_address = (full_house_address if self.is_full_info_mode() else house_address_from_prefix)(address_prefix)
         if not house_address:
             self.log("Поиск помещений без номеров пропущен: не задан адрес дома.")
             return
@@ -6800,7 +7169,8 @@ class ParserWorker(threading.Thread):
                         continue
                     if self.is_full_info_mode():
                         rows_added = self.excel.append_full_object_info(info, search_address=house_address)
-                        self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + 1
+                        self.processed_cadastrals.add(info.cadastral_number)
+                        self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + int(rows_added > 0)
                         self.log(f"  Полный парсинг по голому адресу: записано строк в широкий лист {rows_added}; КН {info.cadastral_number}")
                     elif is_building_or_land(info.object_type):
                         self.metrics["Зданий/участков"] = self.metrics.get("Зданий/участков", 0) + 1
@@ -6878,9 +7248,10 @@ class ParserWorker(threading.Thread):
             # Этап "поиск помещений без номеров" работает наоборот:
             # игнорируем все строки с кв/пом/№ и также строки вида "д 7, 7".
             # Оставляем только голые объекты дома: здание, участок, помещение без номера.
-            if has_unit_marker(text) or has_extra_trailing_unit_without_marker(text, extract_house_no(house_address)):
+            checked_text = full_normalize_unit_address(text) if self.is_full_info_mode() else text
+            if has_unit_marker(checked_text) or has_extra_trailing_unit_without_marker(checked_text, extract_house_no(house_address)):
                 continue
-            if not house_address_matches(house_address, text, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True))):
+            if not house_address_matches(house_address, checked_text, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True))):
                 continue
             seen.add(cad)
             row["row_no"] = len(candidates)
@@ -8112,7 +8483,8 @@ class ParserWorker(threading.Thread):
         payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [candidate["cad"]]})
         return quiet_api_card(payload, candidate, flat_no, search_address,
                               strict_street=bool(self.cfg.get("strict_street_match", False)),
-                              strict_house=bool(self.cfg.get("strict_house_match", True)))
+                              strict_house=bool(self.cfg.get("strict_house_match", True)),
+                              full=self.is_full_info_mode())
 
     def process_flat(self, flat_no: str, search_addresses: str | list[str]) -> None:
         assert self.page is not None
@@ -8242,10 +8614,19 @@ class ParserWorker(threading.Thread):
 
                         if self.is_full_info_mode() and not compare_multiple:
                             rows_added = self.excel.append_full_object_info(info, search_address=search_address)
-                            self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + 1
+                            self.processed_cadastrals.add(info.cadastral_number)
+                            self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + int(rows_added > 0)
                             self.log(f"  Полный парсинг: записано строк в широкий лист {rows_added}; КН {info.cadastral_number}")
                             got_actual = True
                             return
+
+                        if self.is_full_info_mode() and is_building_or_land(info.object_type):
+                            rows_added = self.excel.append_full_object_info(info, search_address=search_address)
+                            self.processed_cadastrals.add(info.cadastral_number)
+                            self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + int(rows_added > 0)
+                            got_actual = True
+                            self.back_to_results()
+                            continue
 
                         if is_building_or_land(info.object_type):
                             got_aux_object = True
@@ -8301,7 +8682,8 @@ class ParserWorker(threading.Thread):
                             rows_added = self.excel.append_full_object_info(
                                 chosen, search_address=search_address
                             )
-                            self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + 1
+                            self.processed_cadastrals.add(chosen.cadastral_number)
+                            self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + int(rows_added > 0)
                             self.log(
                                 f"  Полный парсинг: записано строк {rows_added}; "
                                 f"КН {chosen.cadastral_number}"
@@ -8312,6 +8694,9 @@ class ParserWorker(threading.Thread):
                                 self.metrics.get("Найдено помещений/квартир", 0) + 1
                             )
                         got_actual = True
+                        return
+
+                    if self.is_full_info_mode() and got_actual:
                         return
 
                     # Если по этому варианту нашли точные строки, но все они погашены/не открылись,
@@ -8585,7 +8970,10 @@ class ParserWorker(threading.Thread):
             text = row.get("text") or ""
             cad = row.get("cad") or ""
             try:
-                ok = address_matches(search_address, text, flat_no, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)), allow_unit_without_marker=False)
+                if self.is_full_info_mode():
+                    ok = full_numbered_address_matches(search_address, text, flat_no or "", strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)))
+                else:
+                    ok = address_matches(search_address, text, flat_no, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)), allow_unit_without_marker=False)
             except TypeError:
                 ok = address_matches(search_address, text, flat_no, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)))
             if ok:
@@ -12262,7 +12650,7 @@ class App(tk.Tk):
         cad_path = str(cfg.get("cadastral_queue_file_path") or "").strip()
 
         if cfg.get("quiet_api_mode") and not quiet_api_enabled(cfg):
-            messagebox.showwarning(APP_TITLE, "Тихий режим пока доступен только для нумерованных помещений ОСС/Burmistr и режима «Кадастровые номера». Для других задач или поиска без номеров выберите визуальный режим в верхней части вкладки.")
+            messagebox.showwarning(APP_TITLE, "Тихий режим доступен для ОСС/Burmistr, полных сведений и режима «Кадастровые номера» без поиска помещений без номеров. Для остальных задач выберите визуальный режим в верхней части вкладки.")
             return False
         if mode == "cad_queue":
             if not cad_path:

@@ -70,9 +70,9 @@ class TestQuietMapping(unittest.TestCase):
     def test_default_and_supported_modes(self):
         self.assertFalse(app.DEFAULT_CONFIG["quiet_api_mode"])
         self.assertFalse(app.quiet_api_enabled({}))
-        for mode in ("oss", "cadastral"):
+        for mode in ("oss", "cadastral", "full"):
             self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "parser_mode": mode}))
-        for mode in ("full", "snt", "cad_queue"):
+        for mode in ("snt", "cad_queue"):
             self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "parser_mode": mode}))
         self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "include_unnumbered_house_objects": True}))
         self.assertFalse(app.quiet_api_enabled({"parser_mode": "cadastral", "quiet_api_mode": True, "include_unnumbered_house_objects": True}))
@@ -676,7 +676,7 @@ class TestOssTransportSelector(unittest.TestCase):
                              quiet_api_var=Mock(), _transport_buttons={True: Mock(), False: Mock()},
                              _transport_hint_var=Mock(), _transport_hint_label=Mock(), parser_mode_var=Mock())
         ui.quiet_api_var.get.return_value = True
-        ui.parser_mode_var.get.return_value = "Полные сведения по объектам"
+        ui.parser_mode_var.get.return_value = "Реестр по списку кадастровых номеров"
         app.App._refresh_oss_transport_ui(ui)
         self.assertIn("недоступен", ui._transport_hint_var.set.call_args.args[0])
         ui.quiet_api_var.set.assert_not_called()
@@ -799,6 +799,185 @@ class TestQuietUnnumbered(unittest.TestCase):
                         self.payload(C1, "002001002000"), self.payload(C2)]:
             with self.assertRaises(app.QuietApiError):
                 app.quiet_api_card(payload, candidate, ".", self.HOUSE, strict_street=False, strict_house=True, house_only=True)
+
+
+
+class TestQuietFullExport(unittest.TestCase):
+    HOUSE = "г. Тестоград, ул. Макетная, д. 42"
+
+    def workbook(self, root, append=False):
+        return app.ExcelOutput(root / "absent.xlsx", root / "full.xlsx", Mock(), append_existing=append, export_format="full")
+
+    def full_card(self):
+        p = card(C1, [right("1/4"), right("3/4", R2),
+                      right(None, "00-00/001/2020-003", "Хозяйственное ведение", "02")])
+        p["elements"][0].update(
+            cadQuarter="00:00:000000", regDate=1577836800000, infoUpdateDate=1577836800000,
+            cadCost="12345.67", cadCostDeterminationDate=1577836800000,
+            cadCostRegistrationDate=1577836800000, levelFloor="3",
+            oldNumbers=[{"numType": "Инвентарный номер", "numValue": "001"},
+                        {"numType": "Инвентарный номер", "numValue": "002"}],
+            encumbrances=[{"type": "022007000000", "typeDesc": "Ипотека", "encumbranceNumber": R1, "startDate": 1577836800000},
+                          {"type": "022098000000", "typeDesc": "", "encumbranceNumber": R2, "startDate": 1577836800000}],
+            mainCharacters=[{"code": "05", "description": "Площадь", "value": 45.5, "unitCode": "055", "unitDescription": "кв.м"}],
+            roomAdditionalValue="=1+1", undergroundFloor=0, databaseName="synthetic", token="not-exported")
+        return p
+
+    def parse(self, p, cad=C1, kind="FLAT", flat="8", address=QUERY, house_only=False):
+        return app.quiet_api_card(p, {"cad": cad, "actual": True, "api_type": kind}, flat, address,
+                                  strict_street=True, strict_house=True, house_only=house_only, full=True)
+
+    def test_api_all_fields_all_rights_and_details_in_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = self.workbook(root)
+            info = self.parse(self.full_card())
+            self.assertEqual(len(info.rights), 3)
+            self.assertEqual(out.append_full_object_info(info, QUERY), 3)
+            self.assertEqual(out.append_full_object_info(info, QUERY), 0)
+            out.append_error("8", QUERY, "Проверка", "Синтетическая запись")
+            out.save()
+            wb = load_workbook(out.output_path)
+            self.assertEqual(set(wb.sheetnames), app.FULL_RESULT_SHEETS)
+            ws = wb["Полные сведения"]
+            self.assertEqual(ws.max_column, 39)
+            self.assertEqual(ws.cell(1, 18).value, "Комментарий")
+            self.assertEqual(ws.max_row, 4)
+            self.assertEqual(ws.cell(4, 15).value, "Хозяйственное ведение")
+            self.assertEqual(ws.cell(4, 14).value, "Государственная федеральная")
+            self.assertEqual(ws.cell(2, 23).value, "1/4")
+            self.assertEqual(ws.cell(3, 23).value, "3/4")
+            self.assertIn(ws.cell(4, 23).value, (None, ""))
+            self.assertEqual(ws.cell(2, 12).value, "01.01.2020")
+            self.assertEqual(ws.cell(2, 29).value, "0")
+            self.assertEqual(ws.cell(2, 33).value, "001; 002")
+            self.assertEqual(ws.cell(2, 39).value, 2)
+            self.assertEqual(wb["Обременения"].max_row, 3)
+            self.assertEqual(wb["Обременения"].cell(3, 4).value, "Код: 022098000000")
+            self.assertEqual(wb["Ранее присвоенные номера"].max_row, 3)
+            self.assertEqual(wb["Характеристики объектов"].max_row, 2)
+            detail = {r[11].value: r for r in wb["Все сведения карточки"].iter_rows(min_row=2)}
+            self.assertIn("rights[3].rightTypeDesc", detail)
+            self.assertIn("oldNumbers[2].numValue", detail)
+            self.assertNotIn("databaseName", detail)
+            self.assertNotIn("token", detail)
+            self.assertEqual(detail["roomAdditionalValue"][9].data_type, "s")
+            self.assertEqual(detail["roomAdditionalValue"][9].value, "=1+1")
+            wb.close()
+            lw = load_workbook(out.log_path)
+            self.assertIn("Ошибки", lw.sheetnames)
+            self.assertFalse(app.FULL_RESULT_SHEETS & set(lw.sheetnames))
+            lw.close()
+
+    def test_house_objects_and_parking(self):
+        land_address = self.HOUSE.replace("д. 42", "з/у 42")
+        p = card(C1, [], address=land_address)
+        p["elements"][0].update(objType="002001001000", purpose=None,
+                                landCategory="003002000000", permittedUse=["141001020000"],
+                                permittedUseByDoc="Для макета", mainCharacters=[])
+        land = self.parse(p, kind="PARCEL", flat=".", address=self.HOUSE, house_only=True)
+        self.assertEqual(land.object_type, "Земельный участок")
+        self.assertEqual(land.purpose, "Для макета")
+        fields, _, _, _ = app.full_api_export_fields(land.full_api_data)
+        self.assertEqual(fields[6], "Земли населенных пунктов")
+        self.assertEqual(fields[8], "141001020000")
+        p = card(C2, [], address=self.HOUSE + ", машино-место 8")
+        p["elements"][0].update(objType="002001009000", purpose=None)
+        parking = self.parse(p, cad=C2, address=self.HOUSE + ", машино-место 8")
+        self.assertEqual(parking.object_type, "Машино-место")
+        with self.assertRaises(app.QuietApiError):
+            self.parse(p, cad=C2, address=self.HOUSE + ", кв 8")
+        self.assertTrue(app.full_numbered_address_matches(self.HOUSE + ", кладовая 8",
+                         self.HOUSE + ", кладовка 8", "8", strict_street=True, strict_house=True))
+
+    def test_invalid_full_data_and_missing_rights(self):
+        p = self.full_card()
+        p["elements"][0]["encumbrances"] = "invalid"
+        with self.assertRaises(app.QuietApiError):
+            self.parse(p)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.workbook(Path(tmp))
+            info = self.parse(card())
+            self.assertEqual(out.append_full_object_info(info, QUERY), 1)
+            self.assertIn(out.full_wide_ws.cell(2, 23).value, ("", None))
+            self.assertEqual(out.full_wide_ws.cell(2, 16).value, ".")
+
+    def test_visual_expands_fields_and_nonownership_rights(self):
+        raw = (
+            "Общая информация\nВид объекта недвижимости\nПомещение\nСтатус объекта\nАктуально\n"
+            f"Кадастровый номер\n{C1}\nДата присвоения кадастрового номера\n01.01.2020\n"
+            f"Характеристики объекта\nАдрес (местоположение)\n{ADDR}\nПлощадь, кв.м\n45.5\n"
+            "Назначение\nЖилое\nЭтаж\n3\nРанее присвоенные номера\nИнвентарный номер\n001\n"
+            "Сведения о правах и ограничениях (обременениях)\nВид, номер и дата государственной регистрации права\n"
+            f"Собственность\n№ {R1}\nот 01.01.2020\nХозяйственное ведение\n№ {R2}\nот 01.01.2020\n"
+            f"Ограничение прав и обременение объекта недвижимости\nИпотека\n№ {R1}\nот 01.01.2020\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.workbook(Path(tmp))
+            info = app.parse_card_text(raw, "8")
+            self.assertEqual(out.append_full_object_info(info, QUERY), 2)
+            self.assertEqual(out.full_wide_ws.cell(3, 15).value, "Хозяйственное ведение")
+            self.assertEqual(out.full_wide_ws.cell(2, 20).value, "01.01.2020")
+            self.assertIn(out.full_wide_ws.cell(2, 23).value, ("", None))
+            self.assertEqual(out.full_detail_sheets["Обременения"].max_row, 2)
+            self.assertEqual(out.full_detail_sheets["Ранее присвоенные номера"].cell(2, 5).value, "001")
+
+    def test_resume_legacy_and_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Полные сведения"
+            ws.append(app.FULL_WIDE_HEADERS[:18])
+            ws.append(["", "", "8", C1] + [""] * 14)
+            wb.save(root / "full.xlsx")
+            out = self.workbook(root, append=True)
+            self.assertEqual(out.full_wide_ws.max_column, 39)
+            self.assertEqual(out.full_wide_ws.cell(2, 4).value, C1)
+            self.assertEqual(out.append_full_object_info(self.parse(self.full_card()), QUERY), 0)
+            info = self.parse(card(C2), cad=C2)
+            baseline = {ws.title: ws.max_row for ws in [out.full_wide_ws, out.full_info_ws, *out.full_detail_sheets.values()]}
+            original = out._append_full_row
+            def fail(ws, row):
+                original(ws, row)
+                if ws is out.full_info_ws:
+                    raise RuntimeError("synthetic write failure")
+            with patch.object(out, "_append_full_row", side_effect=fail):
+                with self.assertRaises(RuntimeError):
+                    out.append_full_object_info(info, QUERY)
+            for name, count in baseline.items():
+                self.assertEqual(out.wb[name].max_row, count)
+            self.assertNotIn(C2, out.full_saved_cadastrals)
+            self.assertEqual(out.append_full_object_info(info, QUERY), 1)
+            out.save()
+            resumed = self.workbook(root, append=True)
+            self.assertEqual(resumed.full_saved_cadastrals, {C1, C2})
+
+    def test_full_worker_numbered_and_unnumbered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = worker_shell()
+            w.cfg.update(parser_mode="full", address_prefix=self.HOUSE + ", кв",
+                         include_unnumbered_house_objects=True, resume_enabled=True)
+            w.excel = self.workbook(root)
+            w.done_units = set()
+            w.progress_state = {}
+            w.progress_path = root / "state.json"
+            w.quiet_request = Mock(side_effect=[[search_item()], self.full_card()])
+            w.process_flat("8", QUERY)
+            self.assertEqual(w.metrics["Полных карточек"], 1)
+            w.excel.save()
+            land_address = self.HOUSE.replace("д. 42", "з/у 42")
+            p = card(C2, [], address=land_address)
+            p["elements"][0].update(objType="002001001000", purpose=None, landCategory="003002000000")
+            w.quiet_request = Mock(side_effect=[[dict(search_item(C2, land_address), type="PARCEL")], p])
+            w.run_quiet_unnumbered_stage()
+            self.assertEqual(w.done_units, {"__UNNUMBERED__"})
+            self.assertEqual(w.metrics["Полных карточек"], 2)
+            self.assertIn(C2, w.excel.full_saved_cadastrals)
+            wb = load_workbook(w.excel.output_path)
+            self.assertEqual(wb["Полные сведения"].max_row, 5)
+            self.assertIn("Обременения", wb.sheetnames)
+            wb.close()
 
 
 class TestQuietSnt(unittest.TestCase):
