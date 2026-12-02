@@ -6356,6 +6356,8 @@ class ParserWorker(threading.Thread):
         self.ready_event = ready_event
         self.pause_event = pause_event
         self.stop_event = stop_event
+        self.shutdown_event = threading.Event()
+        self._task_stopped = False
         self.playwright = None
         self.context = None
         self.page = None
@@ -6506,11 +6508,17 @@ class ParserWorker(threading.Thread):
         Это позволяет запустить следующий дом/объект без повторной авторизации:
         пользователь меняет настройки и снова нажимает «Старт».
         """
-        while not self.stop_event.is_set():
+        while not self.shutdown_event.is_set():
             self.idle = False
+            self._task_stopped = False
             self._quiet_task_interrupted = False
             try:
-                self._run_inner()
+                if not self.stop_event.is_set():
+                    self._run_inner()
+            except StopRequested:
+                self._task_stopped = True
+                self._quiet_task_interrupted = quiet_api_enabled(self.cfg)
+                self.log("Текущая задача остановлена.")
             except Exception:
                 self._quiet_task_interrupted = quiet_api_enabled(self.cfg)
                 self.log("Критическая ошибка:\n" + traceback.format_exc())
@@ -6524,29 +6532,31 @@ class ParserWorker(threading.Thread):
                     self.log(f"Не удалось сохранить Excel: {e}")
                 self.excel = None
 
+            self._task_stopped = self._task_stopped or self.stop_event.is_set()
             self.completed_task_id += 1
 
-            if self.stop_event.is_set():
+            if self.shutdown_event.is_set():
                 break
 
-            if self.cfg.get("close_browser_after_finish", False):
+            if self.cfg.get("close_browser_after_finish", False) and not self._task_stopped:
                 break
 
             self.idle = True
-            task_status = "Задача прервана, очередь не завершена. " if self._quiet_task_interrupted else "Задача завершена. "
+            task_status = "Задача прервана, очередь не завершена. " if self._task_stopped or self._quiet_task_interrupted else "Задача завершена. "
             self.log(
                 task_status + "Браузер пока оставлен открытым. "
                 "Можно изменить настройки и нажать «Старт» — следующая задача пойдёт в этом же браузере без новой авторизации. "
                 "Чтобы закрыть браузер, нажмите «Стоп» или выберите закрытие в появившемся вопросе."
             )
 
-            # Ждём либо следующую задачу, либо команду Стоп.
-            while not self.stop_event.is_set():
+            # Остановка задачи не завершает браузерную сессию.
+            # Ждём следующую задачу или подтверждённое закрытие браузера.
+            while not self.shutdown_event.is_set():
                 if self.next_task_event.wait(timeout=0.5):
                     self.next_task_event.clear()
                     break
 
-            if self.stop_event.is_set():
+            if self.shutdown_event.is_set():
                 break
 
             self.log("Запускаю следующую задачу в уже открытом браузере.")
@@ -6557,7 +6567,22 @@ class ParserWorker(threading.Thread):
         self.log("Работа завершена.")
 
     def request_next_task(self, cfg: dict[str, Any]) -> None:
+        if self.shutdown_event.is_set():
+            return
         self.cfg = cfg.copy()
+        self.stop_event.clear()
+        self.idle = False
+        self.next_task_event.set()
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        self.pause_event.set()
+        self.ready_event.set()
+
+    def request_shutdown(self) -> None:
+        self.shutdown_event.set()
+        self.idle = False
+        self.request_stop()
         self.next_task_event.set()
 
     def close_browser(self) -> None:
@@ -13309,11 +13334,31 @@ class App(tk.Tk):
         self.refresh_action_buttons()
 
     def stop_worker(self) -> None:
-        self.stop_event.set()
-        self.pause_event.set()
-        self.ready_event.set()
-        self.refresh_action_buttons()
-        self.log("Получена команда Стоп. Ожидаю остановки текущего шага.")
+        worker = self.worker
+        if not worker or not worker.is_alive() or worker.shutdown_event.is_set():
+            return
+        if worker.idle:
+            self._prompted_close_task_id = worker.completed_task_id
+            self._ask_close_browser(worker)
+            self.refresh_action_buttons()
+            return
+        if not self.stop_event.is_set():
+            worker.request_stop()
+            self.refresh_action_buttons()
+            self.log("Получена команда Стоп. Ожидаю остановки текущего шага.")
+
+    def _ask_close_browser(self, worker: ParserWorker, task_status: str = "") -> None:
+        close_it = messagebox.askyesno(
+            APP_TITLE,
+            (task_status + "\n\n" if task_status else "")
+            + "Закрыть временный браузер?\n\n"
+            "Да — закрыть браузер.\n"
+            "Нет — оставить открытым, чтобы запустить следующую задачу без новой авторизации.",
+        )
+        if close_it:
+            worker.request_shutdown()
+        else:
+            self.log("Браузер оставлен открытым. Измените настройки и нажмите «Старт» для следующей задачи.")
 
     def open_output_folder(self) -> None:
         cfg = self.collect_cfg()
@@ -13364,13 +13409,7 @@ class App(tk.Tk):
             )
             if not close_it:
                 return
-            self.stop_event.set()
-            self.pause_event.set()
-            self.ready_event.set()
-            try:
-                worker.next_task_event.set()
-            except Exception:
-                pass
+            worker.request_shutdown()
             try:
                 worker.join(timeout=5)
             except Exception:
@@ -13393,21 +13432,18 @@ class App(tk.Tk):
                 worker
                 and worker.is_alive()
                 and getattr(worker, "idle", False)
+                and not worker.shutdown_event.is_set()
                 and getattr(worker, "completed_task_id", 0) > self._prompted_close_task_id
             ):
                 task_id = getattr(worker, "completed_task_id", 0)
                 self._prompted_close_task_id = task_id
-                task_status = "Очередь прервана, сохранён частичный результат." if getattr(worker, "_quiet_task_interrupted", False) else "Задача завершена."
-                close_it = messagebox.askyesno(
-                    APP_TITLE,
-                    task_status + "\n\nЗакрыть временный браузер?\n\n"
-                    "Да — закрыть браузер.\n"
-                    "Нет — оставить открытым, чтобы запустить следующую задачу без новой авторизации.",
-                )
-                if close_it:
-                    self.stop_worker()
+                if worker._task_stopped:
+                    task_status = "Текущая задача остановлена."
+                elif getattr(worker, "_quiet_task_interrupted", False):
+                    task_status = "Очередь прервана, сохранён частичный результат."
                 else:
-                    self.log("Браузер оставлен открытым. Измените настройки и нажмите «Старт» для следующей задачи.")
+                    task_status = "Задача завершена."
+                self._ask_close_browser(worker, task_status)
         except Exception as e:
             self.log(f"Не удалось показать вопрос о закрытии браузера: {e}")
 
