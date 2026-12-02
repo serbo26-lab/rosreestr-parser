@@ -9890,7 +9890,7 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1200x780")
+        self.geometry("1400x900")
         self.minsize(1050, 680)
 
         self.base_dir = app_dir()
@@ -9915,40 +9915,148 @@ class App(tk.Tk):
         # Automatic stable update check never blocks the main window.
         self.after(1000, self._check_update_after_launch)
 
-    def _make_scrollable_tab(self, notebook: ttk.Notebook, title: str) -> ttk.Frame:
-        """Создаёт вкладку с вертикальной прокруткой и прокруткой колесом мыши."""
-        outer = ttk.Frame(notebook)
-        notebook.add(outer, text=title)
+    def _configure_ui_styles(self) -> None:
+        """Local light theme, without additional dependencies."""
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        surface, ink, border = "#FFFFFF", "#1E293B", "#D7DEE8"
+        self.configure(background="#F1F5F9")
+        style.configure(".", font=("Segoe UI", 9), foreground=ink)
+        style.configure("TFrame", background=surface)
+        style.configure("TLabel", background=surface, foreground=ink)
+        style.configure("TLabelframe", background=surface, bordercolor=border,
+                        lightcolor=surface, darkcolor=surface, relief="solid", borderwidth=1)
+        style.configure("TLabelframe.Label", background=surface, foreground="#334155",
+                        font=("Segoe UI", 10, "bold"))
+        style.configure("TButton", background="#F8FAFC", foreground=ink, bordercolor=border,
+                        lightcolor="#F8FAFC", darkcolor="#F8FAFC", padding=(8, 5), relief="flat")
+        style.map("TButton", background=[("disabled", "#F1F5F9"), ("pressed", "#DCE7F4"), ("active", "#E8EFF8")],
+                  foreground=[("disabled", "#8793A3")], bordercolor=[("focus", "#2563EB")])
+        style.configure("Primary.TButton", background="#1D4ED8", foreground=surface,
+                        bordercolor="#1D4ED8", lightcolor="#1D4ED8", darkcolor="#1D4ED8",
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Primary.TButton", background=[("disabled", "#DCE3ED"), ("pressed", "#1E40AF"), ("active", "#2563EB")],
+                  foreground=[("disabled", "#8491A2"), ("!disabled", surface)])
+        style.configure("Stop.TButton", foreground="#991B1B")
+        style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#991B1B")])
+        style.configure("TEntry", fieldbackground=surface, bordercolor=border, padding=(5, 3))
+        style.configure("TCombobox", fieldbackground=surface, background="#F8FAFC",
+                        bordercolor=border, padding=(5, 3), arrowsize=13)
+        style.map("TCombobox", fieldbackground=[("disabled", "#F1F5F9"), ("readonly", surface)],
+                  selectbackground=[("readonly", surface)], selectforeground=[("readonly", ink)])
+        style.map("TEntry", fieldbackground=[("readonly", "#F1F5F9"), ("disabled", "#F1F5F9")],
+                  bordercolor=[("focus", "#2563EB")])
+        for kind in ("TCheckbutton", "TRadiobutton"):
+            style.configure(kind, background=surface, foreground=ink, padding=(0, 3))
+            style.map(kind, background=[("active", surface)], foreground=[("disabled", "#8793A3")])
+        for orientation in ("Vertical", "Horizontal"):
+            style.configure(f"{orientation}.TScrollbar", background="#D0DAE6",
+                            troughcolor="#F1F5F9", bordercolor="#F1F5F9", arrowsize=12)
+        style.configure("Sidebar.TFrame", background="#F1F5F9")
+        style.configure("Sidebar.TLabel", background="#F1F5F9", foreground="#64748B",
+                        font=("Segoe UI", 9, "bold"))
+        style.configure("Brand.TLabel", background="#F1F5F9", foreground="#1E293B",
+                        font=("Segoe UI", 12, "bold"))
+        style.configure("Nav.TButton", background="#F1F5F9", bordercolor="#F1F5F9",
+                        lightcolor="#F1F5F9", darkcolor="#F1F5F9", anchor="w", padding=(10, 7))
+        style.map("Nav.TButton", background=[("active", "#E2E8F0"), ("pressed", "#DCE7F4")])
+        style.configure("Selected.Nav.TButton", background="#DCE9FF", foreground="#1746A2",
+                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Selected.Nav.TButton", background=[("active", "#CFE1FF"), ("pressed", "#C6DAFA")])
+        self.option_add("*Text.background", surface)
+        self.option_add("*Text.foreground", ink)
+        self.option_add("*Text.selectBackground", "#DCE9FF")
+        self.option_add("*Text.selectForeground", ink)
+        self.option_add("*Text.highlightBackground", border)
+        self.option_add("*Text.highlightColor", "#2563EB")
+        self.option_add("*Text.highlightThickness", 1)
+        self.option_add("*Text.relief", "flat")
 
-        canvas = tk.Canvas(outer, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
+    def _build_navigation(self) -> ttk.Frame:
+        shell = ttk.Frame(self, style="Sidebar.TFrame")
+        shell.pack(fill=tk.BOTH, expand=True)
+        sidebar = ttk.Frame(shell, style="Sidebar.TFrame", padding=(10, 14, 10, 10), width=184)
+        sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        sidebar.pack_propagate(False)
+        ttk.Label(sidebar, text="Парсер\nРосреестра", style="Brand.TLabel").pack(anchor="w", padx=8, pady=(0, 14))
+        self._nav_buttons = {}
+        self._pages = []
+        self._page_footers = {}
 
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        def nav(index: int, title: str, *, inset: bool = False) -> None:
+            button = ttk.Button(sidebar, text=title, style="Nav.TButton",
+                                command=lambda: self._select_tab(index))
+            button.pack(fill=tk.X, padx=(10 if inset else 0, 0), pady=1)
+            self._nav_buttons[index] = button
 
-        content = ttk.Frame(canvas, padding=12)
+        def heading(title: str) -> None:
+            ttk.Label(sidebar, text=title, style="Sidebar.TLabel").pack(anchor="w", padx=8, pady=(12, 3))
+
+        nav(0, "Главная")
+        heading("ОСС / МКД")
+        nav(1, "Парсинг", inset=True)
+        nav(2, "Сопоставление", inset=True)
+        nav(3, "WIKI", inset=True)
+        heading("СНТ / земли")
+        nav(4, "Парсинг", inset=True)
+        nav(5, "Актуализация", inset=True)
+        nav(6, "WIKI", inset=True)
+        heading("ГСК")
+        nav(8, "Парсинг", inset=True)
+        ttk.Separator(sidebar).pack(fill=tk.X, pady=(10, 6))
+        nav(7, "О программе")
+        ttk.Separator(shell, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y)
+        workspace = ttk.Frame(shell)
+        workspace.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        workspace.rowconfigure(0, weight=1)
+        workspace.columnconfigure(0, weight=1)
+        return workspace
+
+    def _make_scrollable_tab(self, workspace: ttk.Frame, title: str, *, pinned: bool = False) -> ttk.Frame:
+        """Independent scroll state per page, with optional fixed parser footer."""
+        outer = ttk.Frame(workspace)
+        self._pages.append(outer)
+        if pinned:
+            footer = ttk.Frame(outer, padding=(12, 4, 12, 8))
+            footer.pack(side=tk.BOTTOM, fill=tk.X)
+            ttk.Separator(outer).pack(side=tk.BOTTOM, fill=tk.X)
+
+        viewport = ttk.Frame(outer)
+        viewport.pack(fill=tk.BOTH, expand=True)
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(viewport, highlightthickness=0, background="#FFFFFF")
+        scrollbar = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=canvas.yview)
+        horizontal = ttk.Scrollbar(viewport, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        content = ttk.Frame(canvas, padding=(14, 12, 14, 12))
+        if pinned:
+            self._page_footers[content] = footer
         window_id = canvas.create_window((0, 0), window=content, anchor="nw")
 
-        def update_scrollregion(_event=None) -> None:
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        def resize_content(_event=None) -> None:
+            available = canvas.winfo_width()
+            width = max(available, content.winfo_reqwidth())
+            if int(float(canvas.itemcget(window_id, "width"))) != width:
+                canvas.itemconfigure(window_id, width=width)
+            canvas.configure(scrollregion=(0, 0, width, max(content.winfo_reqheight(), canvas.winfo_height())))
+            if width > available:
+                horizontal.grid(row=1, column=0, sticky="ew")
+            else:
+                horizontal.grid_remove()
+                canvas.xview_moveto(0)
 
-        def resize_content(event) -> None:
-            canvas.itemconfigure(window_id, width=event.width)
-
-        content.bind("<Configure>", update_scrollregion)
+        content.bind("<Configure>", resize_content)
         canvas.bind("<Configure>", resize_content)
-
-        # Колесо мыши должно работать по области вкладки, а не только по scrollbar.
         if not hasattr(self, "_scrollable_canvases"):
             self._scrollable_canvases = []
         self._scrollable_canvases.append(canvas)
         self._install_global_mousewheel_scroll()
-
-        # PageUp/PageDown тоже работают, если фокус внутри вкладки.
         canvas.bind("<Prior>", lambda _e: canvas.yview_scroll(-1, "pages"))
         canvas.bind("<Next>", lambda _e: canvas.yview_scroll(1, "pages"))
-
         return content
 
     def _make_collapsible_section(self, parent, title: str, *, visible: bool = False):
@@ -9971,15 +10079,20 @@ class App(tk.Tk):
             refresh()
 
         toggle_btn = ttk.Button(header, text="", command=toggle)
-        toggle_btn.pack(anchor="w")
+        toggle_btn.pack(fill=tk.X, anchor="w")
         refresh()
         return body, toggle
 
     def _select_tab(self, tab_index: int) -> None:
-        try:
-            self.notebook.select(tab_index)
-        except Exception:
-            pass
+        if not 0 <= tab_index < len(self._pages):
+            return
+        previous = getattr(self, "_selected_page", None)
+        if previous is not None:
+            self._pages[previous].grid_remove()
+            self._nav_buttons[previous].configure(style="Nav.TButton")
+        self._pages[tab_index].grid(row=0, column=0, sticky="nsew")
+        self._nav_buttons[tab_index].configure(style="Selected.Nav.TButton")
+        self._selected_page = tab_index
 
     def _find_scroll_canvas_under_pointer(self):
         """Возвращает прокручиваемый canvas той вкладки/области, над которой сейчас курсор."""
@@ -10461,27 +10574,25 @@ class App(tk.Tk):
         return entry
 
     def _build_ui(self) -> None:
-        notebook = ttk.Notebook(self)
-        notebook.pack(fill=tk.BOTH, expand=True)
-
-        home_tab = self._make_scrollable_tab(notebook, "Главная")
-        parser_tab = self._make_scrollable_tab(notebook, "ОСС / МКД — парсинг")
-        match_tab = self._make_scrollable_tab(notebook, "ОСС / МКД — сопоставление")
-        wiki_oss_tab = self._make_scrollable_tab(notebook, "WIKI ОСС")
-        snt_tab = self._make_scrollable_tab(notebook, "СНТ / земли — парсинг")
-        snt_update_tab = self._make_scrollable_tab(notebook, "СНТ — актуализация")
-        wiki_snt_tab = self._make_scrollable_tab(notebook, "WIKI СНТ")
-        about_tab = self._make_scrollable_tab(notebook, "О программе")
-        gsk_tab = self._make_scrollable_tab(notebook, "ГСК — парсинг")
-        self.notebook = notebook
+        self._configure_ui_styles()
+        workspace = self._build_navigation()
+        # Stable page indices preserve all existing home-card navigation.
+        home_tab = self._make_scrollable_tab(workspace, "Главная")
+        parser_tab = self._make_scrollable_tab(workspace, "ОСС / МКД — парсинг", pinned=True)
+        match_tab = self._make_scrollable_tab(workspace, "ОСС / МКД — сопоставление")
+        wiki_oss_tab = self._make_scrollable_tab(workspace, "WIKI ОСС")
+        snt_tab = self._make_scrollable_tab(workspace, "СНТ / земли — парсинг", pinned=True)
+        snt_update_tab = self._make_scrollable_tab(workspace, "СНТ — актуализация")
+        wiki_snt_tab = self._make_scrollable_tab(workspace, "WIKI СНТ")
+        about_tab = self._make_scrollable_tab(workspace, "О программе")
+        gsk_tab = self._make_scrollable_tab(workspace, "ГСК — парсинг", pinned=True)
         self.bind("<Configure>", self.adjust_log_heights, add="+")
         self._build_home_ui(home_tab)
 
         frm = parser_tab
-        self._build_oss_transport_switch(frm)
-
-        title = ttk.Label(frm, text="ОСС / МКД — парсинг", font=("Segoe UI", 14, "bold"))
+        title = ttk.Label(frm, text="ОСС / МКД — парсинг", font=("Segoe UI", 18, "bold"))
         title.pack(anchor="w", pady=(0, 8))
+        self._build_oss_transport_switch(frm)
         ttk.Label(
             frm,
             text="Сбор сведений по квартирам, помещениям и машино-местам. Основные поля видны сразу, расширенные и служебные настройки раскрываются при необходимости.",
@@ -10680,17 +10791,6 @@ class App(tk.Tk):
         buttons = ttk.Frame(frm)
         buttons.pack(fill=tk.X, pady=12)
 
-        row1 = ttk.Frame(buttons)
-        row1.pack(fill=tk.X, pady=(0, 5))
-        self.start_btn = ttk.Button(row1, text="Старт", command=self.start_worker)
-        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.continue_btn = ttk.Button(row1, text="Продолжить после входа/капчи", command=self.continue_manual)
-        self.continue_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.pause_btn = ttk.Button(row1, text="Пауза", command=self.toggle_pause)
-        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.stop_btn = ttk.Button(row1, text="Стоп", command=self.stop_worker)
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 8))
-
         row2 = ttk.Frame(buttons)
         row2.pack(fill=tk.X, pady=(0, 5))
         ttk.Button(row2, text="Сохранить настройки", command=self.save_settings).pack(side=tk.LEFT, padx=(0, 8))
@@ -10713,7 +10813,9 @@ class App(tk.Tk):
         )
         note.pack(anchor="w", pady=(0, 6))
 
-        self.log_text = self._build_parser_log_panel(frm, "Лог ОСС", "oss")
+        footer = self._page_footers[frm]
+        self._build_parser_action_bar(footer, "", "Старт", self.start_worker)
+        self.log_text = self._build_parser_log_panel(footer, "Лог ОСС", "oss")
 
         self._build_snt_ui(snt_tab)
         self._build_gsk_ui(gsk_tab)
@@ -10725,12 +10827,13 @@ class App(tk.Tk):
         self.update_progress_label()
         self.update_snt_progress_label()
 
+        self._select_tab(0)
         self.log("Готово. Проверьте настройки и нажмите «Старт».")
 
     def adjust_log_heights(self, _event=None) -> None:
         """Сжимает окна логов по высоте при уменьшении окна программы."""
         try:
-            h = max(6, min(16, int((self.winfo_height() - 520) / 24)))
+            h = max(5, min(10, int((self.winfo_height() - 420) / 45)))
             if hasattr(self, "log_text"):
                 self.log_text.configure(height=h)
             if hasattr(self, "match_log"):
@@ -11407,9 +11510,9 @@ class App(tk.Tk):
             wiki_text.configure(state="disabled")
 
     def _build_snt_ui(self, frm: ttk.Frame) -> None:
-        self._build_snt_transport_switch(frm)
-        title = ttk.Label(frm, text="СНТ / земли — парсинг", font=("Segoe UI", 14, "bold"))
+        title = ttk.Label(frm, text="СНТ / земли — парсинг", font=("Segoe UI", 18, "bold"))
         title.pack(anchor="w", pady=(0, 8))
+        self._build_snt_transport_switch(frm)
 
         info = ttk.Label(
             frm,
@@ -11527,17 +11630,6 @@ class App(tk.Tk):
 
         buttons = ttk.Frame(frm)
         buttons.pack(fill=tk.X, pady=12)
-        row1 = ttk.Frame(buttons)
-        row1.pack(fill=tk.X, pady=(0, 5))
-        self.snt_start_btn = ttk.Button(row1, text="Старт СНТ", command=self.start_snt_worker)
-        self.snt_start_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.snt_continue_btn = ttk.Button(row1, text="Продолжить после входа/капчи", command=self.continue_manual)
-        self.snt_continue_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.snt_pause_btn = ttk.Button(row1, text="Пауза", command=self.toggle_pause)
-        self.snt_pause_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.snt_stop_btn = ttk.Button(row1, text="Стоп", command=self.stop_worker)
-        self.snt_stop_btn.pack(side=tk.LEFT, padx=(0, 8))
-
         row2 = ttk.Frame(buttons)
         row2.pack(fill=tk.X, pady=(0, 5))
         ttk.Button(row2, text="Сохранить настройки СНТ", command=self.save_snt_settings).pack(side=tk.LEFT, padx=(0, 8))
@@ -11548,11 +11640,13 @@ class App(tk.Tk):
         row3.pack(fill=tk.X)
         ttk.Button(row3, text="Сбросить прогресс СНТ", command=self.reset_snt_progress_from_ui).pack(side=tk.LEFT, padx=(0, 8))
 
-        self.snt_log_text = self._build_parser_log_panel(frm, "Лог СНТ", "snt")
+        footer = self._page_footers[frm]
+        self._build_parser_action_bar(footer, "snt_", "Старт СНТ", self.start_snt_worker)
+        self.snt_log_text = self._build_parser_log_panel(footer, "Лог СНТ", "snt")
         self.update_snt_progress_label()
 
     def _build_gsk_ui(self, frm: ttk.Frame) -> None:
-        ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 18, "bold")).pack(anchor="w", pady=(0, 8))
         ttk.Label(frm, text="Тихий API (экспериментальный): земельные участки и гаражи, зарегистрированные как здания/ОКС. Помещения пока фиксируются в спорных результатах. Настройки и прогресс независимы от СНТ.",
                   wraplength=950, foreground="#555555").pack(anchor="w", pady=(0, 10))
         saved = self.cfg.get("gsk_settings")
@@ -11596,23 +11690,14 @@ class App(tk.Tk):
         ttk.Label(opts, text="Пресет").grid(row=3, column=0, sticky="w", pady=4)
         self.gsk_preset = tk.StringVar(value=saved.get("preset") if saved.get("preset") in SPEED_PRESETS else "Обычно")
         ttk.Combobox(opts, textvariable=self.gsk_preset, values=tuple(SPEED_PRESETS), state="readonly", width=18).grid(row=3, column=1, sticky="w", pady=4)
-        buttons = ttk.Frame(frm)
-        buttons.pack(fill=tk.X, pady=(8, 4))
-        for attr, title, command in (
-            ("gsk_start_btn", "Старт ГСК", self.start_gsk_worker),
-            ("gsk_continue_btn", "Продолжить после входа/капчи", self.continue_manual),
-            ("gsk_pause_btn", "Пауза", self.toggle_pause),
-            ("gsk_stop_btn", "Стоп", self.stop_worker),
-        ):
-            btn = ttk.Button(buttons, text=title, command=command)
-            btn.pack(side=tk.LEFT, padx=(0, 8))
-            setattr(self, attr, btn)
         buttons2 = ttk.Frame(frm)
         buttons2.pack(fill=tk.X, pady=(0, 4))
         ttk.Button(buttons2, text="Сохранить настройки ГСК", command=self.save_gsk_settings).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(buttons2, text="Открыть папку результата", command=self.open_gsk_output_folder).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(buttons2, text="Сбросить прогресс ГСК", command=self.reset_gsk_progress).pack(side=tk.LEFT, padx=(0, 8))
-        self.gsk_log_text = self._build_parser_log_panel(frm, "Лог ГСК", "gsk")
+        footer = self._page_footers[frm]
+        self._build_parser_action_bar(footer, "gsk_", "Старт ГСК", self.start_gsk_worker)
+        self.gsk_log_text = self._build_parser_log_panel(footer, "Лог ГСК", "gsk")
 
     def _browse_gsk_output(self) -> None:
         path = filedialog.asksaveasfilename(title="Итоговый Excel ГСК", defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")])
@@ -11999,7 +12084,7 @@ class App(tk.Tk):
         btns = ttk.Frame(frm)
         btns.pack(fill=tk.X, pady=(8, 8))
         ttk.Button(btns, text="Сохранить настройки", command=self.save_snt_update_settings).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(btns, text="Выполнить актуализацию", command=self.run_snt_update).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btns, text="Выполнить актуализацию", command=self.run_snt_update, style="Primary.TButton").pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(btns, text="Открыть папку результата", command=self.open_snt_update_output_folder).pack(side=tk.LEFT)
 
         log_frame = ttk.LabelFrame(frm, text="Лог актуализации СНТ", padding=6)
@@ -12194,7 +12279,7 @@ class App(tk.Tk):
         btns = ttk.Frame(frm)
         btns.pack(fill=tk.X, pady=10)
         ttk.Button(btns, text="Предпросмотр распознавания", command=self.preview_reconcile).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(btns, text="Сопоставить", command=self.run_reconcile).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btns, text="Сопоставить", command=self.run_reconcile, style="Primary.TButton").pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(btns, text="Открыть папку результата", command=self.open_match_output_folder).pack(side=tk.LEFT)
 
         help_text = (
@@ -12611,6 +12696,20 @@ class App(tk.Tk):
             self.vars[key].set(path)
             self._remember_dir_for_key(key, path)
 
+    def _build_parser_action_bar(self, parent, prefix: str, start_title: str, start_command) -> None:
+        """Same fixed controls and original callbacks in ОСС, СНТ and ГСК."""
+        bar = ttk.Frame(parent)
+        bar.pack(fill=tk.X, pady=(0, 4))
+        for suffix, title, command, style in (
+            ("start_btn", start_title, start_command, "Primary.TButton"),
+            ("continue_btn", "Продолжить после входа/капчи", self.continue_manual, "TButton"),
+            ("pause_btn", "Пауза", self.toggle_pause, "TButton"),
+            ("stop_btn", "Стоп", self.stop_worker, "Stop.TButton"),
+        ):
+            button = ttk.Button(bar, text=title, command=command, style=style)
+            button.pack(side=tk.LEFT, padx=(0, 6))
+            setattr(self, prefix + suffix, button)
+
     def _build_parser_log_panel(self, parent, title: str, mode: str):
         panel = ttk.LabelFrame(parent, text=title, padding=6)
         panel.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
@@ -12618,7 +12717,7 @@ class App(tk.Tk):
         toolbar.pack(fill=tk.X, pady=(0, 4))
         body = ttk.Frame(panel)
         body.pack(fill=tk.BOTH, expand=True)
-        widget = tk.Text(body, height=10, wrap="word", font=("Consolas", 10), undo=False)
+        widget = tk.Text(body, height=6, wrap="word", font=("Consolas", 10), undo=False, padx=8, pady=5)
         scroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=widget.yview)
         widget.configure(yscrollcommand=scroll.set)
         widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -12633,7 +12732,7 @@ class App(tk.Tk):
         )
         menu = tk.Menu(widget, tearoff=0)
         for label, command in actions:
-            ttk.Button(toolbar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Button(toolbar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 4))
             menu.add_command(label=label, command=command)
 
         def select_all(_event):
