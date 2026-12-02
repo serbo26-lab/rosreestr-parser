@@ -908,9 +908,9 @@ def normalize_snt_land_sheet_headers(ws) -> None:
         pass
 
 
-def remove_sheets_except(wb, keep_names: set[str], fallback_name: str = "Лист") -> None:
-    # Оставляем только листы из keep_names, где реально есть данные после заголовка.
-    existing_keep = [name for name in wb.sheetnames if name in keep_names and worksheet_has_data(wb[name])]
+def remove_sheets_except(wb, keep_names: set[str], fallback_name: str = "Лист", *, keep_empty: set[str] | None = None) -> None:
+    # Оставляем листы с данными, а для нового прохода — также обязательный заголовок.
+    existing_keep = [name for name in wb.sheetnames if name in keep_names and (worksheet_has_data(wb[name]) or name in (keep_empty or set()))]
     if not existing_keep:
         if fallback_name in keep_names and fallback_name in wb.sheetnames:
             # Empty SNT results retain the real headers and can be resumed.
@@ -936,7 +936,7 @@ def atomic_save_workbook(wb, path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[str] | None = None, log_path: Path | None = None, log_kind: str = "", atomic: bool = False) -> Path:
+def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[str] | None = None, log_path: Path | None = None, log_kind: str = "", atomic: bool = False, keep_empty_result: set[str] | None = None) -> Path:
     """
     Сохраняет два файла:
     - основной файл только с результатами;
@@ -949,7 +949,7 @@ def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[s
 
     result_wb = workbook_copy(wb)
     fallback = "Земельные участки" if result_sheets == {"Земельные участки", "Здания"} else "Данные"
-    remove_sheets_except(result_wb, result_sheets, fallback_name=fallback)
+    remove_sheets_except(result_wb, result_sheets, fallback_name=fallback, keep_empty=keep_empty_result)
     if atomic:
         atomic_save_workbook(result_wb, output_path)
     else:
@@ -2619,7 +2619,7 @@ def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
     return (
         cfg.get("quiet_api_mode") is True
         and mode in {"oss", "cadastral"}
-        and not cfg.get("include_unnumbered_house_objects", False)
+        and (mode == "oss" or not cfg.get("include_unnumbered_house_objects", False))
         and (mode != "oss" or str(cfg.get("oss_export_format") or "burmistr") == "burmistr")
     )
 
@@ -2700,8 +2700,37 @@ def quiet_api_right(record: Any) -> RightInfo | None:
                      api_share=share, share_source=source, api_ownership_form=form)
 
 
+def quiet_unnumbered_address_matches(house: str, address: str, *, strict_street: bool, strict_house: bool) -> bool:
+    # Work with the address itself, not the search text with an appended KN.
+    if not address or has_unit_marker(address):
+        return False
+    def house_no(value: str) -> str:
+        explicit = extract_house_no(value)
+        if explicit:
+            return explicit
+        tail = normalize_text(value).rsplit(",", 1)[-1].strip()
+        return tail.upper() if re.fullmatch(r"[0-9]+(?:/[0-9]+)?[а-яa-z]?", tail, re.I) else ""
+    expected = house_no(house)
+    if not expected or house_no(address) != expected:
+        return False
+    if has_extra_trailing_unit_without_marker(address, expected):
+        return False
+    settlement = extract_query_settlement(house)
+    if settlement and not settlement_matches(settlement, address):
+        return False
+    # Strict street extraction expects an explicit house marker. Normalize only
+    # the verified trailing bare house number, never a numbered unit.
+    def explicit_house(value: str) -> str:
+        if extract_house_no(value):
+            return value
+        return value.rsplit(",", 1)[0].rstrip() + ", д. " + expected
+    return house_address_matches(explicit_house(house), explicit_house(address),
+                                 strict_street=strict_street, strict_house=strict_house)
+
+
 def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
-                   search_address: str, *, strict_street: bool, strict_house: bool) -> ObjectInfo | None:
+                   search_address: str, *, strict_street: bool, strict_house: bool,
+                   house_only: bool = False) -> ObjectInfo | None:
     if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
         raise QuietApiError("API карточки: неизвестная структура ответа.")
     elements = payload["elements"]
@@ -2725,8 +2754,15 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
     address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
     if not object_type or not isinstance(address, str) or not address.strip():
         raise QuietApiError("API карточки: отсутствует тип объекта или читаемый адрес.")
-    if not address_matches(search_address, address, flat, strict_street=strict_street,
-                           strict_house=strict_house, allow_unit_without_marker=False):
+    if house_only:
+        kinds = {"PARCEL": {"002001001000"}, "OKS": {"002001002000", "002001004000", "002001005000"},
+                 "FLAT": {"002001003000", "002001009000"}}
+        if str(obj.get("objType")) not in kinds.get(candidate.get("api_type"), set()):
+            raise QuietApiError("API без номера: вид объекта не совпадает с выдачей.")
+        if not quiet_unnumbered_address_matches(search_address, address, strict_street=strict_street, strict_house=strict_house):
+            raise QuietApiError("API без номера: адрес карточки не подтверждает объект дома без номера.")
+    elif not address_matches(search_address, address, flat, strict_street=strict_street,
+                             strict_house=strict_house, allow_unit_without_marker=False):
         raise QuietApiError("API карточки: адрес или номер помещения не совпадает с заданием.")
     rights_data = obj.get("rights")
     if not isinstance(rights_data, list):
@@ -2739,12 +2775,17 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
     area = obj.get("area")
     if area not in (None, "") and (type(area) not in (str, int, float) or burmistr_area_number(area) is None):
         raise QuietApiError("API карточки: неизвестный формат или недопустимая площадь.")
+    purpose = QUIET_ROOM_PURPOSES.get(str(obj.get("purpose") or ""), "")
+    if house_only and candidate.get("api_type") == "OKS":
+        purpose = quiet_snt_label(obj.get("purpose"), QUIET_BUILDING_PURPOSES)
+    elif house_only and candidate.get("api_type") == "PARCEL":
+        purpose = quiet_snt_scalar(obj.get("permittedUseByDoc")) or quiet_snt_label(obj.get("landCategory"), QUIET_LAND_CATEGORIES)
     return ObjectInfo(
         flat_no=flat, area=str(area) if area not in (None, "") else ".",
         cadastral_number=obj["cadNumber"],
         ownership_form=QUIET_OWNERSHIP_FORMS.get(str(obj.get("ownershipType") or ""), ""),
         address=address, object_type=object_type, status="Актуально" if current else "Погашено",
-        purpose=QUIET_ROOM_PURPOSES.get(str(obj.get("purpose") or ""), ""),
+        purpose=purpose,
         floor=str(obj.get("levelFloor") or obj.get("floor") or ""),
         cadastral_cost=str(obj.get("cadCost") or ""), rights=rights, from_quiet_api=True,
     )
@@ -5066,7 +5107,8 @@ def snt_building_totals_from_sheet(ws) -> dict[str, int]:
     }
 
 class ExcelOutput:
-    def __init__(self, template_path: Path, output_path: Path, log: Callable[[str], None], append_existing: bool = False, export_format: str = "burmistr"):
+    def __init__(self, template_path: Path, output_path: Path, log: Callable[[str], None], append_existing: bool = False, export_format: str = "burmistr", *, quiet_unnumbered_atomic: bool = False):
+        self.quiet_unnumbered_atomic = quiet_unnumbered_atomic
         self.template_path = template_path
         self.output_path = output_path
         self.log = log
@@ -5082,6 +5124,10 @@ class ExcelOutput:
         if append_existing and output_path.exists():
             self.wb = load_workbook(output_path)
             self.ws = self.wb.active
+            if quiet_unnumbered_atomic and export_format == "burmistr":
+                # Old numbered quiet results may contain only the auxiliary sheet.
+                self.ws = self.wb["Данные"] if "Данные" in self.wb.sheetnames else self.wb.create_sheet("Данные", 0)
+                self.wb.active = self.wb.index(self.ws)
             self._merge_existing_log_workbook()
         elif template_path.exists():
             self.wb = load_workbook(template_path)
@@ -5805,7 +5851,8 @@ class ExcelOutput:
         else:
             result_sheets = RESULT_SHEETS
         self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result",
-                                                     atomic=self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER)
+                                                     atomic=(self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) or getattr(self, "quiet_unnumbered_atomic", False),
+                                                     keep_empty_result={"Данные"} if getattr(self, "quiet_unnumbered_atomic", False) else None)
 
 
 # ----------------------------- Playwright worker -----------------------------
@@ -5933,7 +5980,7 @@ class ParserWorker(threading.Thread):
             state["done_cadastrals"] = sorted(getattr(self, "processed_cadastrals", set()))
             if self.excel:
                 state["output_path"] = str(self.excel.output_path)
-            if self.is_snt_mode() and quiet_api_enabled(self.cfg):
+            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
                 fd, filename = tempfile.mkstemp(prefix=".progress-", suffix=".tmp", dir=path.parent)
                 os.close(fd)
                 tmp = Path(filename)
@@ -5947,8 +5994,8 @@ class ParserWorker(threading.Thread):
                     json.dump(state, f, ensure_ascii=False, indent=2)
         except Exception as e:
             self.log(f"Не удалось сохранить прогресс: {e}")
-            if self.is_snt_mode() and quiet_api_enabled(self.cfg):
-                raise QuietApiError("СНТ: не удалось сохранить файл прогресса.") from None
+            if quiet_api_enabled(self.cfg) and (self.is_snt_mode() or self.cfg.get("include_unnumbered_house_objects", False)):
+                raise QuietApiError("Не удалось сохранить файл прогресса тихого режима.") from None
 
     def mark_unit_done(self, unit_no: str, status: str = "done") -> None:
         if not bool(self.cfg.get("resume_enabled", True)):
@@ -6112,7 +6159,8 @@ class ParserWorker(threading.Thread):
             export_format = str(self.cfg.get("oss_export_format") or "burmistr")
         else:
             export_format = "burmistr"
-        self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format)
+        self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format,
+                                 quiet_unnumbered_atomic=self.parser_mode() == "oss" and quiet_api_enabled(self.cfg) and self.cfg.get("include_unnumbered_house_objects", False))
         if self.is_snt_mode() and quiet_api_enabled(self.cfg):
             self.excel.wb.properties.identifier = SNT_QUIET_WORKBOOK_MARKER
         elif self.is_snt_mode() and self.excel.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER:
@@ -6331,8 +6379,26 @@ class ParserWorker(threading.Thread):
             else:
                 self.log("Этап квартир/помещений по номерам выключен, ручная очередь пустая.")
 
+        if quiet_mode and self.metrics["Осталось номеров API"] > 0:
+            quiet_interrupted = True
         if bool(self.cfg.get("include_unnumbered_house_objects", False)) and not self.stop_event.is_set():
-            if bool(self.cfg.get("resume_enabled", True)) and "__UNNUMBERED__" in getattr(self, "done_units", set()):
+            if quiet_mode:
+                if quiet_interrupted:
+                    self.metrics["Этап без номеров API"] = "Не начат: этап номеров прерван"
+                else:
+                    try:
+                        self.run_quiet_unnumbered_stage()
+                    except StopRequested:
+                        quiet_interrupted = True
+                        self.metrics["Этап без номеров API"] = "Прерван"
+                    except Exception as exc:
+                        quiet_interrupted = True
+                        self.metrics["Этап без номеров API"] = "Прерван"
+                        self.metrics["Остановок тихого режима"] += 1
+                        reason = str(exc) if isinstance(exc, QuietApiError) else "Ошибка обработки или сохранения объекта без номера."
+                        self.log(f"Тихий поиск без номеров остановлен: {reason}")
+                        self.excel.append_error(".", house_address_from_prefix(address_prefix), "Тихий режим остановлен", reason)
+            elif bool(self.cfg.get("resume_enabled", True)) and "__UNNUMBERED__" in getattr(self, "done_units", set()):
                 self.log("Этап 2 пропущен: поиск помещений без номеров уже был выполнен по файлу прогресса.")
             else:
                 self.log("Этап 2: поиск помещений без номеров по голому адресу дома.")
@@ -6568,6 +6634,100 @@ class ParserWorker(threading.Thread):
 
         if not self.service_page_ready():
             raise RuntimeError("Не удалось открыть страницу сервиса справочной информации")
+
+    def run_quiet_unnumbered_stage(self) -> None:
+        """Checkpoint only after the entire extra pass and its Excel are saved."""
+        if self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_units", True) and "__UNNUMBERED__" in self.done_units:
+            self.metrics["Этап без номеров API"] = "Пропущен по прогрессу"
+            return
+        self.metrics["Этап без номеров API"] = "В работе"
+        self.process_quiet_unnumbered_house_objects()
+        self.excel.save()
+        self.mark_unit_done("__UNNUMBERED__")
+        self.metrics["Этап без номеров API"] = "Завершён"
+
+    def process_quiet_unnumbered_house_objects(self) -> None:
+        """One house search, sequential verified cards, no DOM pagination."""
+        house = house_address_from_prefix(str(self.cfg.get("address_prefix") or ""))
+        if not house:
+            raise QuietApiError("API без номера: не задан адрес дома.")
+        if not self.wait_control():
+            raise StopRequested("Остановка до поиска без номеров")
+        # Actual workbook rows are authoritative for this pass, including auxiliary
+        # objects written by the numbered pass or before a checkpoint interruption.
+        saved = set()
+        for sheet_name in ("Данные", "Здания и участки"):
+            if sheet_name not in self.excel.wb.sheetnames:
+                continue
+            ws = self.excel.wb[sheet_name]
+            col = get_col_by_header(ws, 1, ["кадастровый номер"])
+            if col:
+                for idx in range(2, ws.max_row + 1):
+                    cad = str(ws.cell(idx, col).value or "").strip()
+                    if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", cad):
+                        saved.add(cad)
+        self.log(f"Этап 2: тихий поиск объектов без номера по адресу {house}")
+        rows = quiet_api_search_rows(self.quiet_request(QUIET_SEARCH_PATH, {"term": house, "objType": "all"}))
+        self.metrics["Строк поиска без номеров API"] = len(rows)
+        self.metrics["Карточек без номеров API записано"] = 0
+        self.metrics["КН без номеров уже в Excel"] = 0
+        strict_street = bool(self.cfg.get("strict_street_match", False))
+        strict_house = bool(self.cfg.get("strict_house_match", True))
+        seen = set()
+        for row in rows:
+            if not self.wait_control():
+                raise StopRequested("Остановка при обработке объектов без номеров")
+            cad = row["cad"]
+            address = row["text"].removesuffix(" " + cad)
+            if not quiet_unnumbered_address_matches(house, address, strict_street=strict_street, strict_house=strict_house):
+                self.excel.append_search_result(house, ".", cad, row["text"], "Отклонён", "Не объект этого дома без номера")
+                self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
+                continue
+            if cad in seen:
+                continue
+            seen.add(cad)
+            if cad in saved:
+                self.metrics["КН без номеров уже в Excel"] += 1
+                continue
+            if row["actual"] is False:
+                self.excel.append_search_result(house, ".", cad, row["text"], "Пропущено", "Погашенный объект")
+                self.metrics["Погашенных"] = self.metrics.get("Погашенных", 0) + 1
+                continue
+            if row["api_type"] not in {"PARCEL", "OKS", "FLAT"}:
+                self.excel.append_disputed(house, ".", cad, row["text"], "Требуется ручная проверка", "Неизвестный тип объекта без номера", cad)
+                raise QuietApiError("API без номера: неизвестный тип объекта в поиске.")
+            self.excel.append_search_result(house, ".", cad, row["text"], "Принят к открытию", "Дом совпал, номера помещения нет")
+            payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]})
+            info = quiet_api_card(payload, row, ".", house, strict_street=strict_street, strict_house=strict_house, house_only=True)
+            if info is None or info.status != "Актуально":
+                raise QuietApiError("API без номера: актуальная карточка не подтверждена.")
+            if not self.wait_control():
+                raise StopRequested("Остановка до записи объекта без номера")
+            auxiliary = row["api_type"] in {"PARCEL", "OKS"}
+            target = self.excel.aux_ws if auxiliary else self.excel.ws
+            before = target.max_row
+            try:
+                if auxiliary:
+                    self.excel.append_building_land(info, source=f"Поиск по голому адресу: {house}")
+                    metric = "Зданий/участков"
+                else:
+                    self.write_object_rows(info)
+                    metric = "Найдено помещений/квартир"
+            except Exception:
+                # A partially written multi-right object must not be persisted by
+                # the outer cleanup or mistaken for a complete card on resume.
+                if target.max_row > before:
+                    target.delete_rows(before + 1, target.max_row - before)
+                self.processed_cadastrals.discard(cad)
+                raise
+            self.excel.save()
+            saved.add(cad)
+            self.processed_cadastrals.add(cad)
+            if self.cfg.get("resume_enabled", True):
+                self.save_progress_state()
+            self.metrics[metric] = self.metrics.get(metric, 0) + 1
+            self.metrics["Карточек без номеров API записано"] += 1
+        self.log(f"Тихий поиск без номеров завершён: записано объектов {self.metrics['Карточек без номеров API записано']}.")
 
     def process_unnumbered_house_objects(self) -> None:
         """Дополнительный проход: поиск по голому адресу дома. Помещения без номера идут в основной лист, здания/участки — в отдельный лист."""

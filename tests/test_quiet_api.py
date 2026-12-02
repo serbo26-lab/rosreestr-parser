@@ -74,7 +74,8 @@ class TestQuietMapping(unittest.TestCase):
             self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "parser_mode": mode}))
         for mode in ("full", "snt", "cad_queue"):
             self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "parser_mode": mode}))
-        self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "include_unnumbered_house_objects": True}))
+        self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "include_unnumbered_house_objects": True}))
+        self.assertFalse(app.quiet_api_enabled({"parser_mode": "cadastral", "quiet_api_mode": True, "include_unnumbered_house_objects": True}))
         self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "oss_export_format": "roskvartal"}))
 
     def test_separate_progress(self):
@@ -680,6 +681,116 @@ class TestOssTransportSelector(unittest.TestCase):
         self.assertIn("недоступен", ui._transport_hint_var.set.call_args.args[0])
         ui.quiet_api_var.set.assert_not_called()
         self.assertTrue(ui.cfg["quiet_api_mode"])
+
+class TestQuietUnnumbered(unittest.TestCase):
+    HOUSE = "г. Тестоград, ул. Макетная, д. 42"
+    C3 = "00:00:000000:1003"
+    C4 = "00:00:000000:1004"
+
+    def search(self, cad, kind="FLAT", actual=True, address=None):
+        return dict(search_item(cad, address or self.HOUSE, actual), type=kind)
+
+    def payload(self, cad, kind="002001003000", address=None):
+        result = card(cad, [right("1/1", kind="Собственность")], address=address or self.HOUSE)
+        result["elements"][0]["objType"] = kind
+        return result
+
+    def worker(self, root, append=False):
+        w = worker_shell()
+        w.cfg.update(address_prefix=self.HOUSE + ", кв", include_unnumbered_house_objects=True, resume_enabled=True)
+        w.done_units = set()
+        w.progress_state = {}
+        w.progress_path = root / "state.json"
+        w.excel = app.ExcelOutput(root / "absent.xlsx", root / "result.xlsx", Mock(), append_existing=append, export_format="burmistr", quiet_unnumbered_atomic=True)
+        return w
+
+    def test_house_filter_excludes_units_and_other_houses(self):
+        for addr in [self.HOUSE, "г. Тестоград, ул. Макетная, 42"]:
+            for strict in (False, True):
+                self.assertTrue(app.quiet_unnumbered_address_matches(self.HOUSE, addr, strict_street=strict, strict_house=True))
+        for addr in [self.HOUSE + ", кв. 8", self.HOUSE + ", пом. 8", self.HOUSE + ", 8",
+                     self.HOUSE.replace("42", "420"), self.HOUSE.replace("42", "42/1"),
+                     self.HOUSE.replace("Тестоград", "Другоград"), ""]:
+            with self.subTest(addr=addr):
+                self.assertFalse(app.quiet_unnumbered_address_matches(self.HOUSE, addr, strict_street=False, strict_house=True))
+
+    def test_one_search_routes_all_types_and_preserves_shares(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = self.worker(root)
+            land = self.payload(C2, "002001001000")
+            land["elements"][0]["permittedUseByDoc"] = "Для макета"
+            room = self.payload(C1)
+            room["elements"][0]["rights"] = [right("1/4"), right("3/4", R2)]
+            w.quiet_request = Mock(side_effect=[
+                [self.search(C1), self.search(C2, "PARCEL"), self.search(self.C3, "OKS"),
+                 self.search(self.C4, actual=False), self.search(C1), self.search("00:00:000000:1005", address=self.HOUSE + ", кв 8")],
+                room, land, self.payload(self.C3, "002001002000")])
+            w.run_quiet_unnumbered_stage()
+            self.assertEqual(w.quiet_request.call_count, 4)
+            self.assertEqual(w.quiet_request.call_args_list[0].args[0], app.QUIET_SEARCH_PATH)
+            self.assertEqual(w.metrics["Карточек без номеров API записано"], 3)
+            self.assertEqual(w.metrics["Зданий/участков"], 2)
+            self.assertEqual(w.done_units, {"__UNNUMBERED__"})
+            wb = load_workbook(w.excel.output_path)
+            self.assertEqual(wb["Данные"].max_row, 3)
+            self.assertEqual([wb["Данные"].cell(i, 5).value for i in (2, 3)], ["1/4", "3/4"])
+            self.assertEqual(wb["Здания и участки"].max_row, 3)
+            self.assertEqual(wb["Здания и участки"].cell(2, 7).value, "Для макета")
+            wb.close()
+
+    def test_resume_uses_excel_for_aux_and_room_and_keeps_stage_pending_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = self.worker(root)
+            search = [self.search(C1), self.search(C2, "PARCEL"), self.search(self.C3)]
+            w.quiet_request = Mock(side_effect=[search, self.payload(C1), self.payload(C2, "002001001000"), {"count": 0, "elements": []}])
+            with self.assertRaises(app.QuietApiError):
+                w.run_quiet_unnumbered_stage()
+            self.assertNotIn("__UNNUMBERED__", w.done_units)
+            w2 = self.worker(root, append=True)
+            w2.quiet_request = Mock(side_effect=[search, self.payload(self.C3)])
+            w2.run_quiet_unnumbered_stage()
+            self.assertEqual(w2.quiet_request.call_count, 2)
+            self.assertEqual(w2.metrics["КН без номеров уже в Excel"], 2)
+            self.assertEqual(w2.done_units, {"__UNNUMBERED__"})
+            wb = load_workbook(w2.excel.output_path)
+            self.assertEqual(wb["Данные"].max_row, 3)
+            self.assertEqual(wb["Здания и участки"].max_row, 2)
+            wb.close()
+            w2.quiet_request.reset_mock()
+            w2.run_quiet_unnumbered_stage()
+            w2.quiet_request.assert_not_called()
+
+    def test_building_only_result_resumes_without_corrupting_main_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w = self.worker(root)
+            search = [self.search(C2, "PARCEL"), self.search(C1)]
+            w.quiet_request = Mock(side_effect=[search, self.payload(C2, "002001001000"), {"count": 0, "elements": []}])
+            with self.assertRaises(app.QuietApiError):
+                w.run_quiet_unnumbered_stage()
+            wb = load_workbook(w.excel.output_path)
+            self.assertIn("Данные", wb.sheetnames)
+            self.assertEqual(wb["Данные"].cell(1, 3).value, "Кадастровый номер")
+            self.assertEqual(wb["Здания и участки"].max_row, 2)
+            wb.close()
+            w2 = self.worker(root, append=True)
+            w2.quiet_request = Mock(side_effect=[search, self.payload(C1)])
+            w2.run_quiet_unnumbered_stage()
+            self.assertEqual(w2.quiet_request.call_count, 2)
+            wb = load_workbook(w2.excel.output_path)
+            self.assertEqual(wb["Данные"].cell(2, 3).value, C1)
+            self.assertEqual(wb["Здания и участки"].cell(2, 4).value, C2)
+            wb.close()
+
+    def test_card_must_confirm_address_and_type(self):
+        candidate = {"cad": C1, "actual": True, "api_type": "FLAT"}
+        for payload in [self.payload(C1, address=self.HOUSE + ", кв. 8"),
+                        self.payload(C1, "002001002000"), self.payload(C2)]:
+            with self.assertRaises(app.QuietApiError):
+                app.quiet_api_card(payload, candidate, ".", self.HOUSE, strict_street=False, strict_house=True, house_only=True)
+
 
 class TestQuietSnt(unittest.TestCase):
     CITY = "Тестоград"
