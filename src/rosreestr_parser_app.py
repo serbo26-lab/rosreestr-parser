@@ -1334,7 +1334,7 @@ def snt_candidate_match_reason(row_text: str, cad: str, *, city: str, name: str,
 
 # GSK is a separate task type using the tested quiet land/building pipeline.
 # Do not change the СНТ number extraction or its address variants.
-GSK_ORG_RE = r"(?:гск|гк|гпк|пгск|пгк|агк|гаражно[-\s]+строительн\w*\s+кооператив\w*|гаражн\w*\s+(?:потребительск\w*\s+)?кооператив\w*|потребительск\w*\s+гаражн\w*\s+кооператив\w*)"
+GSK_ORG_RE = r"(?:гск|гк|гпк|пгск|пгк|агк|гаражно[-\s]+строительн\w*\s+(?:кооператив\w*|кооп\.?)|гаражн\w*\s+(?:потребительск\w*\s+)?(?:кооператив\w*|товариществ\w*)|потребительск\w*\s+гаражн\w*\s+(?:кооператив\w*|товариществ\w*|обществ\w*))"
 GSK_NUMBER_RE = r"([0-9]+[а-яa-z]?(?:\s*[-/]\s*[0-9а-яa-z]+)?)"
 
 
@@ -1349,21 +1349,25 @@ def gsk_candidate_match_reason(row_text: str, cad: str, *, city: str, name: str,
     text = normalize_address_markers(re.sub(r"\b\d{2}:\d{2}:\d{3,}:\d+\b", " ", str(row_text)))
     key = gsk_name_key(name)
     reasons = []
-    if not city or not settlement_matches(city, text):
+    city_text = re.sub(rf"(?<!\w){GSK_ORG_RE}(?!\w)", ",", text, count=1)
+    if not city or not settlement_matches(city, city_text):
         reasons.append("населённый пункт не совпал")
     if quarters and not cadastral_quarter_ok(cad, quarters):
         reasons.append("кадастровый квартал не совпал")
     # Match the organization name as a full token sequence, not a substring.
     # Require a garage organization marker; an identically named СНТ is not a GSK.
     org = re.search(rf"(?<!\w){GSK_ORG_RE}(?!\w)", text)
-    name_pattern = r"(?<!\w)" + re.escape(key).replace(r"\ ", r"\s+") + r"(?!\w)"
-    match = re.search(name_pattern, text[org.end():]) if org and key else None
+    name_pattern = r"""[\s«"'„]*""" + re.escape(key).replace(r"\ ", r"\s+") + r"(?![\w/-])"
+    match = re.match(name_pattern, text[org.end():]) if org and key else None
     if not match:
         reasons.append("гаражный кооператив не подтверждён")
     else:
         # Prefer the explicit garage number to a preceding street-house number.
         # Only accept a single unambiguous number, not a prefix of a longer one.
         tail = text[org.end() + match.end():].strip(" «»\"'.,")
+        # A longer organization name is not the selected organization.
+        if tail and not re.match(r"(?:№|\d|гараж(?:ный\s+бокс)?\b|бокс\b|помещение\b|пом\.?|земельный\s+участок\b|участок\b|уч\.?|д\.?|дом\b)", tail):
+            return False, "название кооператива не совпало"
         explicit = re.findall(rf"(?<!\w)(?:гараж|бокс|гаражный\s+бокс|помещение|пом\.?)\s*№?\s*{GSK_NUMBER_RE}(?![\w/-])", tail)
         if not explicit:
             explicit = re.findall(rf"(?<!\w)(?:земельный\s+участок|участок|уч\.?|д\.?|дом)\s*№?\s*{GSK_NUMBER_RE}(?![\w/-])", tail)
@@ -1406,7 +1410,7 @@ def gsk_worker_config(base: dict[str, Any], settings: dict[str, Any]) -> dict[st
         "snt_template_path": "template_snt.xlsx", "collect_cadastral_only": False,
         "auto_output_filename": bool(settings.get("auto", True)),
         "resume_enabled": bool(settings.get("resume", True)),
-        "skip_done_units": True, "skip_done_cadastrals": True, "snt_append_existing": True,
+        "skip_done_units": True, "skip_done_cadastrals": True, "snt_append_existing": bool(settings.get("resume", True)),
         "snt_include_actual": bool(settings.get("actual", True)),
         "snt_include_redeemed": bool(settings.get("inactive", True)),
         "snt_write_buildings": True, "snt_write_not_found": True,
@@ -13338,7 +13342,7 @@ class App(tk.Tk):
     def log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
-        if getattr(self, "worker", None) and self.worker.cfg.get("_gsk_mode") and hasattr(self, "gsk_log_text"):
+        if getattr(getattr(self, "worker", None), "cfg", {}).get("_gsk_mode") and hasattr(self, "gsk_log_text"):
             self.gsk_log_text.insert(tk.END, line)
             self.gsk_log_text.see(tk.END)
             return

@@ -1363,5 +1363,98 @@ class TestQuietSnt(unittest.TestCase):
                 app.select_snt_output_path(unrelated, {"parser_mode": "snt", "auto_output_filename": False, "snt_append_existing": False}, {}, "Synthetic", 1, 10)
 
 
+
+class TestGarageCooperative(unittest.TestCase):
+    CITY = "Тестоград"
+    NAME = "Макет"
+    ADDR = "Вымышленная область, г.Тестоград, ГСК «Макет», гараж 8"
+
+    def matches(self, address, number="8", name=NAME, cad=C1):
+        return app.gsk_candidate_match_reason(address, cad, city=self.CITY, name=name,
+                                              plot_no=number, quarters=["00:00:000000"])[0]
+
+    def test_strict_garage_address_forms(self):
+        for addr in (
+            self.ADDR,
+            "г Тестоград ГК Макет гараж №8",
+            "г. Тестоград, ул. Макетная, д. 42, гаражно-строительный кооператив Макет, гараж 8",
+            "г. Тестоград, ГСК«Макет»бокс №8",
+            "г. Тестоград, гаражный кооператив «Макет», №8",
+            "г. Тестоград, ГСК Макет, участок 8",
+            "г. Тестоград, ГСК Макет, 8",
+        ):
+            with self.subTest(addr=addr):
+                self.assertTrue(self.matches(addr))
+        for addr in (
+            self.ADDR.replace("гараж 8", "гараж 81"),
+            self.ADDR.replace("гараж 8", "гараж 8/1"),
+            self.ADDR.replace("гараж 8", "гараж 8А"),
+            self.ADDR.replace("ГСК", "СНТ"),
+            self.ADDR.replace("«Макет»", "«Макет Восток»"),
+            self.ADDR.replace("«Макет»", "«Макетный»"),
+            self.ADDR.replace("«Макет»", "«Другой», Макет"),
+            self.ADDR.replace("Тестоград,", "Демо-град,"),
+            self.ADDR.replace("гараж 8", "гараж 8, бокс 9"),
+            "Вымышленная область, г. Тестоград, ГСК «Макет»",
+        ):
+            with self.subTest(addr=addr):
+                self.assertFalse(self.matches(addr))
+        self.assertTrue(self.matches(self.ADDR.replace("гараж 8", "гараж 8/1"), "8/1"))
+        self.assertFalse(self.matches(self.ADDR, cad="00:00:000001:1001"))
+
+    def test_query_variants_and_settings_are_independent(self):
+        before = {"parser_mode": "oss", "snt_name": "Садовое", "snt_quiet_api_mode": False}
+        cfg = app.gsk_worker_config(before, {"city": self.CITY, "name": self.NAME, "start": "1", "end": "10"})
+        self.assertEqual(before, {"parser_mode": "oss", "snt_name": "Садовое", "snt_quiet_api_mode": False})
+        self.assertTrue(app.quiet_api_enabled(cfg))
+        self.assertFalse(cfg["snt_try_address_variants"])
+        self.assertEqual(app.build_gsk_search_addresses(self.CITY, self.NAME, "8"), ["Тестоград Макет 8"])
+        self.assertIn("Тестоград ГСК Макет гараж 8", app.build_gsk_search_addresses(self.CITY, self.NAME, "8", True))
+        self.assertNotEqual(app.snt_progress_path(Path("."), cfg, 1, 10),
+                            app.snt_progress_path(Path("."), dict(cfg, _gsk_mode=False), 1, 10))
+
+    def test_cards_and_unknown_types_remain_pending(self):
+        helper = TestQuietSnt()
+        w = helper.make_worker()
+        w.cfg.update(_gsk_mode=True, snt_city=self.CITY, snt_name=self.NAME)
+        land = helper.payload()
+        building = helper.payload(C2, status="0", kind="002001002000")
+        land["elements"][0]["address"]["readableAddress"] = self.ADDR
+        building["elements"][0]["address"]["readableAddress"] = self.ADDR
+        building["elements"][0]["purpose"] = "204001000000"
+        c3 = "00:00:000000:1003"
+        w.quiet_request = Mock(side_effect=[
+            [dict(search_item(C1, self.ADDR), type="PARCEL"),
+             dict(search_item(C2, self.ADDR, False), type="OKS"),
+             dict(search_item(c3, self.ADDR, False), type="FLAT")],
+            land, building])
+        self.assertFalse(w.process_quiet_snt_plot("8"))
+        self.assertEqual(w.quiet_request.call_count, 3)
+        w.excel.append_snt_land.assert_called_once()
+        w.excel.append_snt_building.assert_called_once()
+        self.assertEqual(w.excel.append_snt_building.call_args.args[0].purpose, "Нежилое")
+        w.excel.append_disputed.assert_called_once()
+        w.excel.append_snt_not_found.assert_not_called()
+        self.assertEqual(w.processed_cadastrals, {C1, C2})
+
+    def test_workbooks_cannot_be_mixed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gsk = root / "synthetic_gsk.xlsx"
+            snt = root / "synthetic_snt.xlsx"
+            for path, marker in ((gsk, app.GSK_QUIET_WORKBOOK_MARKER), (snt, app.SNT_QUIET_WORKBOOK_MARKER)):
+                x = app.ExcelOutput(root / "absent.xlsx", path, Mock(), export_format="snt")
+                x.wb.properties.identifier = marker
+                x.save()
+            self.assertTrue(app.snt_workbook_matches_transport(gsk, True, gsk=True))
+            self.assertFalse(app.snt_workbook_matches_transport(gsk, True))
+            self.assertFalse(app.snt_workbook_matches_transport(gsk, False))
+            self.assertFalse(app.snt_workbook_matches_transport(snt, True, gsk=True))
+            cfg = app.gsk_worker_config({}, {"city": self.CITY, "name": self.NAME, "auto": False})
+            with self.assertRaises(app.QuietApiError):
+                app.select_snt_output_path(snt, cfg, {}, "Synthetic", 1, 10)
+            self.assertEqual(app.select_snt_output_path(gsk, cfg, {}, "Synthetic", 1, 10), (gsk, True))
+
+
 if __name__ == "__main__":
     unittest.main()
