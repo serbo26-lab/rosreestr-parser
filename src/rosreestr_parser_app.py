@@ -231,6 +231,7 @@ DEFAULT_CONFIG = {
     "try_address_variants": False,
     "quiet_api_mode": False,
     "snt_quiet_api_mode": False,
+    "gsk_settings": {},
     "snt_pause_preset": "Обычно",
     "snt_pause_min_seconds": 3,
     "snt_pause_max_seconds": 7,
@@ -1328,6 +1329,95 @@ def snt_candidate_match_reason(row_text: str, cad: str, *, city: str, name: str,
     if reasons:
         return False, "; ".join(reasons)
     return True, "город/название/квартал/номер участка совпали"
+
+
+
+# GSK is a separate task type using the tested quiet land/building pipeline.
+# Do not change the СНТ number extraction or its address variants.
+GSK_ORG_RE = r"(?:гск|гк|гпк|пгск|пгк|агк|гаражно[-\s]+строительн\w*\s+кооператив\w*|гаражн\w*\s+(?:потребительск\w*\s+)?кооператив\w*|потребительск\w*\s+гаражн\w*\s+кооператив\w*)"
+GSK_NUMBER_RE = r"([0-9]+[а-яa-z]?(?:\s*[-/]\s*[0-9а-яa-z]+)?)"
+
+
+def gsk_name_key(name: str) -> str:
+    name = normalize_text(name)
+    name = re.sub(rf"^{GSK_ORG_RE}(?!\w)\s*", "", name)
+    return name.strip(" «»\"'.,").strip()
+
+
+def gsk_candidate_match_reason(row_text: str, cad: str, *, city: str, name: str,
+                               plot_no: str, quarters: list[str]) -> tuple[bool, str]:
+    text = normalize_address_markers(re.sub(r"\b\d{2}:\d{2}:\d{3,}:\d+\b", " ", str(row_text)))
+    key = gsk_name_key(name)
+    reasons = []
+    if not city or not settlement_matches(city, text):
+        reasons.append("населённый пункт не совпал")
+    if quarters and not cadastral_quarter_ok(cad, quarters):
+        reasons.append("кадастровый квартал не совпал")
+    # Match the organization name as a full token sequence, not a substring.
+    # Require a garage organization marker; an identically named СНТ is not a GSK.
+    org = re.search(rf"(?<!\w){GSK_ORG_RE}(?!\w)", text)
+    name_pattern = r"(?<!\w)" + re.escape(key).replace(r"\ ", r"\s+") + r"(?!\w)"
+    match = re.search(name_pattern, text[org.end():]) if org and key else None
+    if not match:
+        reasons.append("гаражный кооператив не подтверждён")
+    else:
+        # Prefer the explicit garage number to a preceding street-house number.
+        # Only accept a single unambiguous number, not a prefix of a longer one.
+        tail = text[org.end() + match.end():].strip(" «»\"'.,")
+        explicit = re.findall(rf"(?<!\w)(?:гараж|бокс|гаражный\s+бокс|помещение|пом\.?)\s*№?\s*{GSK_NUMBER_RE}(?![\w/-])", tail)
+        if not explicit:
+            explicit = re.findall(rf"(?<!\w)(?:земельный\s+участок|участок|уч\.?|д\.?|дом)\s*№?\s*{GSK_NUMBER_RE}(?![\w/-])", tail)
+        if not explicit:
+            bare = re.fullmatch(rf"\s*№?\s*{GSK_NUMBER_RE}\s*", tail)
+            explicit = [bare.group(1)] if bare else []
+        numbers = {normalize_plot_number(v) for v in explicit if normalize_plot_number(v)}
+        if not numbers:
+            reasons.append("номер гаража не найден в адресе")
+        elif numbers != {normalize_plot_number(plot_no)}:
+            reasons.append("номер гаража не совпал или неоднозначен")
+    return (False, "; ".join(reasons)) if reasons else (True, "город/кооператив/квартал/номер гаража совпали")
+
+
+def build_gsk_search_addresses(city: str, name: str, number: str, try_variants: bool = False) -> list[str]:
+    key = gsk_name_key(name)
+    base = f"{city} {name} {number}".strip()
+    if not try_variants:
+        return [base]
+    forms = [base, f"{city} {name} гараж {number}", f"{city} {name} гараж №{number}",
+             f"{city} {name} бокс {number}", f"{city} {name} бокс №{number}"]
+    for org in ("ГСК", "ГК", "гаражный кооператив", "гаражно-строительный кооператив"):
+        forms.extend((f"{city} {org} {key} {number}", f"{city} {org} {key} гараж {number}"))
+    return list(dict.fromkeys(re.sub(r"\s+", " ", v).strip() for v in forms))
+
+
+def gsk_worker_config(base: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    """Transient mapping only; never overwrite saved СНТ/ОСС preferences."""
+    cfg = dict(base)
+    cfg.update({
+        "parser_mode": "snt", "_gsk_mode": True, "snt_quiet_api_mode": True,
+        "snt_city": str(settings.get("city") or "").strip(),
+        "snt_name": str(settings.get("name") or "").strip(),
+        "snt_cadastral_quarters": str(settings.get("quarters") or ""),
+        "start_flat": int(settings.get("start") or 1), "end_flat": int(settings.get("end") or 1),
+        "extra_unit_numbers": str(settings.get("extra") or ""),
+        "manual_unit_numbers": str(settings.get("manual") or ""),
+        "manual_unit_file_path": "", "search_numbered_units": bool(settings.get("range", True)),
+        "output_path": str(settings.get("output") or "output/gsk/result.xlsx"),
+        "snt_template_path": "template_snt.xlsx", "collect_cadastral_only": False,
+        "auto_output_filename": bool(settings.get("auto", True)),
+        "resume_enabled": bool(settings.get("resume", True)),
+        "skip_done_units": True, "skip_done_cadastrals": True, "snt_append_existing": True,
+        "snt_include_actual": bool(settings.get("actual", True)),
+        "snt_include_redeemed": bool(settings.get("inactive", True)),
+        "snt_write_buildings": True, "snt_write_not_found": True,
+        "snt_try_address_variants": bool(settings.get("variants", False)),
+        "snt_recheck_not_found": False, "snt_only_land": False,
+        "pause_preset": settings.get("preset") if settings.get("preset") in SPEED_PRESETS else "Обычно",
+        "snt_quiet_api_interval_seconds": 3, "snt_quiet_limit_initial_seconds": 600,
+        "snt_quiet_limit_repeat_seconds": 120,
+    })
+    cfg["pause_min_seconds"], cfg["pause_max_seconds"] = SPEED_PRESETS[cfg["pause_preset"]]
+    return cfg
 
 
 def is_land_object(object_type: str) -> bool:
@@ -2927,9 +3017,10 @@ QUIET_BUILDING_PURPOSES = {
     "204006000000": "Гараж",
 }
 SNT_QUIET_WORKBOOK_MARKER = "rosreestr-parser:snt:quiet"
+GSK_QUIET_WORKBOOK_MARKER = "rosreestr-parser:gsk:quiet"
 
 
-def snt_workbook_matches_transport(path: Path, quiet: bool) -> bool:
+def snt_workbook_matches_transport(path: Path, quiet: bool, *, gsk: bool = False) -> bool:
     """Legacy unmarked workbooks are visual. Never append across transports."""
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True)
@@ -2940,7 +3031,9 @@ def snt_workbook_matches_transport(path: Path, quiet: bool) -> bool:
         if not has_result and wb.sheetnames == ["Данные"]:
             ws = wb["Данные"]
             has_result = ws.max_row == 1 and ws.max_column == 1 and ws["A1"].value == "Нет данных"
-        return has_result and ((wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) == quiet)
+        if gsk:
+            return has_result and quiet and wb.properties.identifier == GSK_QUIET_WORKBOOK_MARKER
+        return has_result and wb.properties.identifier != GSK_QUIET_WORKBOOK_MARKER and ((wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) == quiet)
     finally:
         wb.close()
 
@@ -2950,10 +3043,11 @@ def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, 
     """Resolve resume/append/recheck without mixing transports or overwriting a quiet result."""
     quiet = quiet_api_enabled(cfg)
     recheck = bool(cfg.get("snt_recheck_not_found"))
+    gsk = bool(cfg.get("_gsk_mode"))
     previous = Path(str(progress["output_path"])) if cfg.get("resume_enabled", True) and progress.get("output_path") else None
     if recheck or (previous is not None and previous.is_file()):
         selected = path if recheck else previous
-        if not selected.is_file() or not snt_workbook_matches_transport(selected, quiet):
+        if not selected.is_file() or not snt_workbook_matches_transport(selected, quiet, gsk=gsk):
             raise QuietApiError("СНТ: прежний Excel не соответствует выбранному способу парсинга.")
         return selected, True
     auto = bool(cfg.get("auto_output_filename", True))
@@ -2964,7 +3058,9 @@ def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, 
     elif path.exists():
         if not path.is_file():
             raise QuietApiError("СНТ: вместо Excel выбрана папка.")
-        compatible = snt_workbook_matches_transport(path, quiet)
+        compatible = snt_workbook_matches_transport(path, quiet, gsk=gsk)
+        if gsk and not compatible:
+            raise QuietApiError("ГСК: выбран Excel другого режима. Укажите отдельный файл ГСК.")
         if not quiet and not compatible:
             raise QuietApiError("СНТ: выбран Excel другого режима или не итоговый файл СНТ. Укажите другой файл.")
         if compatible and cfg.get("snt_append_existing", True):
@@ -2982,13 +3078,15 @@ def snt_progress_path(base: Path, cfg: dict[str, Any], start: int, end: int) -> 
     city = str(cfg.get("snt_city") or "").strip()
     name = str(cfg.get("snt_name") or "").strip()
     quarters = "_".join(parse_cadastral_quarters(cfg.get("snt_cadastral_quarters") or "")) or "all_quarters"
-    prefix = "snt_quiet" if cfg.get("snt_quiet_api_mode") is True else "snt"
+    prefix = "gsk_quiet" if cfg.get("_gsk_mode") else ("snt_quiet" if cfg.get("snt_quiet_api_mode") is True else "snt")
     slug = filename_slug(f"{prefix}_{city}_{name}_{quarters}_{start}-{end}") or prefix
     return base / "state" / f"progress_{slug}.json"
 
 
 def quiet_snt_extension_candidates(base: Path, cfg: dict[str, Any], start: int, end: int) -> list[tuple[Path, dict[str, Any]]]:
     """Offer explicit continuation only for an unambiguous earlier quiet range."""
+    if cfg.get("_gsk_mode"):
+        return []
     if not (quiet_api_enabled(cfg) and cfg.get("resume_enabled", True)
             and cfg.get("snt_append_existing", True) and cfg.get("auto_output_filename", True)
             and cfg.get("skip_done_cadastrals", True)
@@ -3039,7 +3137,7 @@ def quiet_snt_label(value: Any, dictionary: dict[str, str]) -> str:
 
 
 def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: str,
-                   name: str, quarters: list[str]) -> ObjectInfo:
+                   name: str, quarters: list[str], gsk: bool = False) -> ObjectInfo:
     """Land and inactive cards are mandatory; a missing card is not not-found."""
     if not isinstance(payload, dict) or type(payload.get("count")) is not int or payload["count"] != 1:
         raise QuietApiError("API СНТ: карточка не получена полностью, участок не завершён.")
@@ -3062,7 +3160,8 @@ def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: 
     address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
     if not isinstance(address, str) or not address.strip():
         raise QuietApiError("API СНТ: отсутствует читаемый адрес.")
-    ok, _reason = snt_candidate_match_reason(address, obj["cadNumber"], city=city, name=name, plot_no=plot, quarters=quarters)
+    matcher = gsk_candidate_match_reason if gsk else snt_candidate_match_reason
+    ok, _reason = matcher(address, obj["cadNumber"], city=city, name=name, plot_no=plot, quarters=quarters)
     if not ok:
         raise QuietApiError("API СНТ: адрес карточки не совпал с заданием.")
     rights_data = obj.get("rights")
@@ -6238,7 +6337,7 @@ class ExcelOutput:
         else:
             result_sheets = RESULT_SHEETS
         self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result",
-                                                     atomic=self.export_format == "full" or (self.export_format == "snt" and self.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER) or getattr(self, "quiet_unnumbered_atomic", False),
+                                                     atomic=self.export_format == "full" or (self.export_format == "snt" and self.wb.properties.identifier in {SNT_QUIET_WORKBOOK_MARKER, GSK_QUIET_WORKBOOK_MARKER}) or getattr(self, "quiet_unnumbered_atomic", False),
                                                      keep_empty_result=FULL_RESULT_SHEETS if self.export_format == "full" else {"Данные"} if getattr(self, "quiet_unnumbered_atomic", False) else None)
 
 
@@ -6503,6 +6602,8 @@ class ParserWorker(threading.Thread):
         address_prefix = str(self.cfg.get("address_prefix") or "").strip()
         if self.parser_mode() == "snt":
             address_prefix = f"{self.cfg.get('snt_city') or ''} {self.cfg.get('snt_name') or ''}".strip() or address_prefix
+            if self.cfg.get("_gsk_mode"):
+                address_prefix = "ГСК " + address_prefix
 
         resume_enabled = bool(self.cfg.get("resume_enabled", True))
         self.progress_path = self.build_progress_path(base, address_prefix, start_flat, end_flat)
@@ -6549,7 +6650,7 @@ class ParserWorker(threading.Thread):
         self.excel = ExcelOutput(template_path, output_path, self.log, append_existing=append_existing, export_format=export_format,
                                  quiet_unnumbered_atomic=self.parser_mode() == "oss" and quiet_api_enabled(self.cfg) and self.cfg.get("include_unnumbered_house_objects", False))
         if self.is_snt_mode() and quiet_api_enabled(self.cfg):
-            self.excel.wb.properties.identifier = SNT_QUIET_WORKBOOK_MARKER
+            self.excel.wb.properties.identifier = GSK_QUIET_WORKBOOK_MARKER if self.cfg.get("_gsk_mode") else SNT_QUIET_WORKBOOK_MARKER
         elif self.is_snt_mode() and self.excel.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER:
             self.excel.wb.properties.identifier = None
         self.run_started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
@@ -6821,7 +6922,7 @@ class ParserWorker(threading.Thread):
                 "Версия программы": APP_TITLE,
                 "Дата/время начала": self.run_started_at,
                 "Дата/время окончания": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-                "Режим парсинга": "Реестр земельных участков / СНТ",
+                "Режим парсинга": "ГСК — гаражи и земельные участки" if self.cfg.get("_gsk_mode") else "Реестр земельных участков / СНТ",
                 "Способ получения данных": "Тихий API (экспериментальный)" if quiet_api_enabled(self.cfg) else "Обычный браузер",
                 "Город / населённый пункт": str(self.cfg.get("snt_city") or "").strip(),
                 "Название товарищества": str(self.cfg.get("snt_name") or "").strip(),
@@ -7478,7 +7579,10 @@ class ParserWorker(threading.Thread):
         city = str(self.cfg.get("snt_city") or "").strip()
         name = str(self.cfg.get("snt_name") or "").strip()
         quarters = parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")
-        variants = build_snt_search_addresses(city, name, plot_no, try_variants=bool(self.cfg.get("snt_try_address_variants", False)))
+        gsk = bool(self.cfg.get("_gsk_mode"))
+        builder = build_gsk_search_addresses if gsk else build_snt_search_addresses
+        matcher = gsk_candidate_match_reason if gsk else snt_candidate_match_reason
+        variants = builder(city, name, plot_no, try_variants=bool(self.cfg.get("snt_try_address_variants", False)))
         # Stage a whole plot before writing anything, including removing an old
         # not-found row. Incomplete/blocked responses never become not-found.
         staged = []
@@ -7491,7 +7595,7 @@ class ParserWorker(threading.Thread):
             rows = quiet_api_search_rows(self.quiet_request(QUIET_SEARCH_PATH, {"term": search, "objType": "all"}))
             for row in rows:
                 cad = row["cad"]
-                ok, reason = snt_candidate_match_reason(row["text"], cad, city=city, name=name, plot_no=plot_no, quarters=quarters)
+                ok, reason = matcher(row["text"], cad, city=city, name=name, plot_no=plot_no, quarters=quarters)
                 self.excel.append_search_result(search, plot_no, cad, row["text"], "Принят к открытию" if ok else "Отклонён", reason)
                 if not ok:
                     self.excel.append_rejected(search, plot_no, cad, row["text"], "Отклонён в СНТ", reason)
@@ -7504,6 +7608,14 @@ class ParserWorker(threading.Thread):
                     already_saved = True
                     continue
                 if row["api_type"] not in {"PARCEL", "OKS"}:
+                    if gsk:
+                        if (row["actual"] and self.cfg.get("snt_include_actual", True)) or (not row["actual"] and self.cfg.get("snt_include_redeemed", True)):
+                            pending = True
+                            self.excel.append_disputed(search, plot_no, cad, row["text"], "Требуется перепроверка ГСК", "Помещение/иной тип: обработка карточек пока не подтверждена", cad)
+                            self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                        else:
+                            filtered = True
+                        continue
                     self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Вид объекта не земля или ОКС", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     continue
@@ -7528,7 +7640,7 @@ class ParserWorker(threading.Thread):
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     self.log(f"  СНТ API: погашенный КН {cad} без карточки; участок будет перепроверен при продолжении.")
                     continue
-                info = quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters)
+                info = quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters, gsk=True) if gsk else quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters)
                 opened = True
                 building = not is_land_object(info.object_type)
                 staged.append((info, search, building))
@@ -7540,7 +7652,7 @@ class ParserWorker(threading.Thread):
             self.excel.remove_snt_not_found_rows(plot_no)
         for info, search, building in staged:
             if building:
-                self.excel.append_snt_building(info, plot_no, search_address=search, comment="Объект, найденный по номеру участка. Связь с землёй требует проверки.")
+                self.excel.append_snt_building(info, plot_no, search_address=search, comment="Гараж/ОКС, найденный по номеру. Связь с землёй требует проверки." if gsk else "Объект, найденный по номеру участка. Связь с землёй требует проверки.")
                 metric = "Найдено зданий СНТ"
             else:
                 self.excel.append_snt_land(info, plot_no, search_address=search, comment="Погашенный участок" if info.status == "Погашено" else "Актуальный участок")
@@ -9953,6 +10065,9 @@ class App(tk.Tk):
         card(1, 1, "СНТ — актуализировать рабочий реестр",
              "Обновляет старый рабочий реестр по свежему итоговый файлу и сохраняет пользовательские колонки.",
              "Открыть актуализацию СНТ", 5, 6)
+        card(2, 0, "ГСК — собрать гаражи и землю",
+             "Экспериментальный тихий режим для гаражных кооперативов.",
+             "Открыть парсинг ГСК", 8)
 
     def _normalize_pause_preset_value(self, value: Any) -> str:
         value = str(value or "Обычно")
@@ -10328,6 +10443,7 @@ class App(tk.Tk):
         snt_update_tab = self._make_scrollable_tab(notebook, "СНТ — актуализация")
         wiki_snt_tab = self._make_scrollable_tab(notebook, "WIKI СНТ")
         about_tab = self._make_scrollable_tab(notebook, "О программе")
+        gsk_tab = self._make_scrollable_tab(notebook, "ГСК — парсинг")
         self.notebook = notebook
         self.bind("<Configure>", self.adjust_log_heights, add="+")
         self._build_home_ui(home_tab)
@@ -10571,6 +10687,7 @@ class App(tk.Tk):
         self.log_text = self._build_parser_log_panel(frm, "Лог ОСС", "oss")
 
         self._build_snt_ui(snt_tab)
+        self._build_gsk_ui(gsk_tab)
         self._build_snt_update_ui(snt_update_tab)
         self._build_match_ui(match_tab)
         self._build_about_ui(about_tab)
@@ -10591,6 +10708,8 @@ class App(tk.Tk):
                 self.match_log.configure(height=max(6, min(14, h)))
             if hasattr(self, "snt_log_text"):
                 self.snt_log_text.configure(height=max(6, min(14, h)))
+            if hasattr(self, "gsk_log_text"):
+                self.gsk_log_text.configure(height=max(6, min(14, h)))
         except Exception:
             pass
 
@@ -11402,6 +11521,147 @@ class App(tk.Tk):
 
         self.snt_log_text = self._build_parser_log_panel(frm, "Лог СНТ", "snt")
         self.update_snt_progress_label()
+
+    def _build_gsk_ui(self, frm: ttk.Frame) -> None:
+        ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(frm, text="Тихий API (экспериментальный): земельные участки и гаражи, зарегистрированные как здания/ОКС. Помещения пока фиксируются в спорных результатах. Настройки и прогресс независимы от СНТ.",
+                  wraplength=950, foreground="#555555").pack(anchor="w", pady=(0, 10))
+        saved = self.cfg.get("gsk_settings")
+        saved = saved if isinstance(saved, dict) else {}
+        self.gsk_vars = {}
+        box = ttk.LabelFrame(frm, text="Основные поля", padding=8)
+        box.pack(fill=tk.X, pady=(0, 8))
+        box.columnconfigure(1, weight=1)
+        fields = (
+            ("city", "Город / населённый пункт", ""),
+            ("name", "Название гаражного кооператива", ""),
+            ("quarters", "Кадастровые кварталы", ""),
+            ("start", "Начальный номер гаража", "1"),
+            ("end", "Конечный номер гаража", "100"),
+            ("extra", "Дополнительные номера (например, 12А, 15/1)", ""),
+            ("manual", "Ручная очередь номеров", ""),
+            ("output", "Итоговый Excel", "output/gsk/result.xlsx"),
+        )
+        for idx, (key, label, default) in enumerate(fields):
+            ttk.Label(box, text=label).grid(row=idx, column=0, sticky="w", padx=(0, 8), pady=4)
+            var = tk.StringVar(value=str(saved.get(key, default)))
+            self.gsk_vars[key] = var
+            entry = ttk.Entry(box, textvariable=var)
+            entry.grid(row=idx, column=1, sticky="ew", pady=4)
+            self.bind_editable_widget(entry)
+        ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=7, column=2, padx=6)
+        opts = ttk.LabelFrame(frm, text="Настройки поиска", padding=8)
+        opts.pack(fill=tk.X, pady=(0, 8))
+        self.gsk_checks = {}
+        for idx, (key, label, default) in enumerate((
+            ("range", "Перебирать номера по диапазону", True),
+            ("actual", "Актуальные объекты", True),
+            ("inactive", "Погашенные объекты", True),
+            ("variants", "Расширенный поиск ГСК", False),
+            ("resume", "Продолжение с места", True),
+            ("auto", "Автоматическое имя Excel", True),
+        )):
+            var = tk.BooleanVar(value=bool(saved.get(key, default)))
+            self.gsk_checks[key] = var
+            ttk.Checkbutton(opts, text=label, variable=var).grid(row=idx//2, column=idx%2, sticky="w", padx=(0, 20), pady=3)
+        ttk.Label(opts, text="Пресет").grid(row=3, column=0, sticky="w", pady=4)
+        self.gsk_preset = tk.StringVar(value=saved.get("preset") if saved.get("preset") in SPEED_PRESETS else "Обычно")
+        ttk.Combobox(opts, textvariable=self.gsk_preset, values=tuple(SPEED_PRESETS), state="readonly", width=18).grid(row=3, column=1, sticky="w", pady=4)
+        buttons = ttk.Frame(frm)
+        buttons.pack(fill=tk.X, pady=(8, 4))
+        for attr, title, command in (
+            ("gsk_start_btn", "Старт ГСК", self.start_gsk_worker),
+            ("gsk_continue_btn", "Продолжить после входа/капчи", self.continue_manual),
+            ("gsk_pause_btn", "Пауза", self.toggle_pause),
+            ("gsk_stop_btn", "Стоп", self.stop_worker),
+        ):
+            btn = ttk.Button(buttons, text=title, command=command)
+            btn.pack(side=tk.LEFT, padx=(0, 8))
+            setattr(self, attr, btn)
+        buttons2 = ttk.Frame(frm)
+        buttons2.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(buttons2, text="Сохранить настройки ГСК", command=self.save_gsk_settings).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons2, text="Открыть папку результата", command=self.open_gsk_output_folder).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons2, text="Сбросить прогресс ГСК", command=self.reset_gsk_progress).pack(side=tk.LEFT, padx=(0, 8))
+        self.gsk_log_text = self._build_parser_log_panel(frm, "Лог ГСК", "gsk")
+
+    def _browse_gsk_output(self) -> None:
+        path = filedialog.asksaveasfilename(title="Итоговый Excel ГСК", defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")])
+        if path:
+            self.gsk_vars["output"].set(path)
+
+    def collect_gsk_settings(self) -> dict[str, Any]:
+        settings = {key: var.get().strip() for key, var in self.gsk_vars.items()}
+        settings.update({key: var.get() for key, var in self.gsk_checks.items()})
+        settings["preset"] = self.gsk_preset.get()
+        return settings
+
+    def save_gsk_settings(self) -> dict[str, Any] | None:
+        settings = self.collect_gsk_settings()
+        try:
+            cfg = gsk_worker_config(self.cfg, settings)
+            if not cfg["snt_city"] or not gsk_name_key(cfg["snt_name"]):
+                raise ValueError("Заполните населённый пункт и название кооператива.")
+            if cfg["start_flat"] < 1 or cfg["end_flat"] < cfg["start_flat"]:
+                raise ValueError("Проверьте диапазон номеров.")
+            if settings["quarters"] and not parse_cadastral_quarters(settings["quarters"]):
+                raise ValueError("Не распознаны кадастровые кварталы.")
+            if not settings["actual"] and not settings["inactive"]:
+                raise ValueError("Выберите хотя бы один статус объектов.")
+            if not settings["range"] and not settings["extra"] and not settings["manual"]:
+                raise ValueError("Очередь номеров пуста.")
+            if Path(cfg["output_path"]).suffix.lower() != ".xlsx":
+                raise ValueError("Укажите файл Excel (.xlsx).")
+            self.cfg["gsk_settings"] = settings
+            save_config(self.config_path, sanitize_loaded_config(self.cfg))
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            return None
+        return cfg
+
+    def start_gsk_worker(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Парсер уже запущен.")
+            return
+        cfg = self.save_gsk_settings()
+        if cfg is None:
+            return
+        if self.worker and self.worker.is_alive():
+            if not self.worker.idle:
+                return
+            self.pause_event.set()
+            self.ready_event.clear()
+            self.worker.request_next_task(cfg)
+        else:
+            self.stop_event.clear()
+            self.pause_event.set()
+            self.ready_event.clear()
+            self._prompted_close_task_id = 0
+            self.worker = ParserWorker(cfg, self.log_queue, self.ready_event, self.pause_event, self.stop_event)
+            self.worker.start()
+        self.gsk_log_text.insert(tk.END, "Старт ГСК (тихий API).\n")
+        self.refresh_action_buttons()
+
+    def open_gsk_output_folder(self) -> None:
+        path = Path(self.gsk_vars["output"].get() or "output/gsk/result.xlsx")
+        folder = (path if path.is_absolute() else self.base_dir / path).parent
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(folder)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+
+    def reset_gsk_progress(self) -> None:
+        if self._transport_task_running():
+            messagebox.showinfo(APP_TITLE, "Остановите текущую задачу.")
+            return
+        try:
+            cfg = gsk_worker_config(self.cfg, self.collect_gsk_settings())
+            path = snt_progress_path(self.base_dir, cfg, cfg["start_flat"], cfg["end_flat"])
+            if messagebox.askyesno(APP_TITLE, "Сбросить прогресс только этого диапазона ГСК? Excel останется без изменений."):
+                path.unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
 
     def _browse_snt(self, key: str, mode: str) -> None:
         initial = self.snt_vars.get(key).get() if hasattr(self, "snt_vars") and key in self.snt_vars else ""
@@ -12395,8 +12655,8 @@ class App(tk.Tk):
         if not text:
             messagebox.showinfo(APP_TITLE, "Лог пуст.")
             return
-        key = "snt_output_path" if mode == "snt" else "output_path"
-        variables = self.snt_vars if mode == "snt" else self.vars
+        key = "output" if mode == "gsk" else "snt_output_path" if mode == "snt" else "output_path"
+        variables = self.gsk_vars if mode == "gsk" else self.snt_vars if mode == "snt" else self.vars
         value = variables[key].get() if key in variables else self.cfg.get(key, "output/result.xlsx")
         output = Path(str(value or "output/result.xlsx"))
         if not output.is_absolute():
@@ -12926,6 +13186,8 @@ class App(tk.Tk):
         except Exception:
             worker_mode = ""
         if worker_mode == "snt":
+            if self.worker and self.worker.cfg.get("_gsk_mode"):
+                return dict(self.worker.cfg)  # ГСК changes take effect on the next task.
             return self.collect_snt_cfg()
         return self.collect_cfg()
 
@@ -12934,6 +13196,8 @@ class App(tk.Tk):
         worker = self.worker
         if not worker or not worker.is_alive():
             return
+        if worker.cfg.get("_gsk_mode"):
+            return  # Do not persist transient mapped GSK values into СНТ settings.
         try:
             new_cfg = self.collect_live_cfg_for_worker()
             safe_keys = {
@@ -12966,7 +13230,7 @@ class App(tk.Tk):
                 btn.configure(state=state)
 
         pause_text = "Продолжить" if paused else "Пауза"
-        for name in ("pause_btn", "snt_pause_btn"):
+        for name in ("pause_btn", "snt_pause_btn", "gsk_pause_btn"):
             btn = getattr(self, name, None)
             if btn:
                 try:
@@ -12974,7 +13238,7 @@ class App(tk.Tk):
                 except Exception:
                     pass
 
-        for name in ("stop_btn", "snt_stop_btn"):
+        for name in ("stop_btn", "snt_stop_btn", "gsk_stop_btn"):
             btn = getattr(self, name, None)
             if btn:
                 try:
@@ -12984,7 +13248,7 @@ class App(tk.Tk):
 
         # Старт активен, если парсер не работает, или если браузер оставлен открытым и поток idle.
         start_state = "normal" if (not worker_active or idle) else "disabled"
-        for name in ("start_btn", "snt_start_btn"):
+        for name in ("start_btn", "snt_start_btn", "gsk_start_btn"):
             btn = getattr(self, name, None)
             if btn:
                 try:
@@ -12994,7 +13258,7 @@ class App(tk.Tk):
 
         # Кнопка входа/капчи не нужна во время обычной паузы.
         continue_state = "disabled" if paused else ("normal" if worker_active else "disabled")
-        for name in ("continue_btn", "snt_continue_btn"):
+        for name in ("continue_btn", "snt_continue_btn", "gsk_continue_btn"):
             btn = getattr(self, name, None)
             if btn:
                 try:
@@ -13074,6 +13338,10 @@ class App(tk.Tk):
     def log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
+        if getattr(self, "worker", None) and self.worker.cfg.get("_gsk_mode") and hasattr(self, "gsk_log_text"):
+            self.gsk_log_text.insert(tk.END, line)
+            self.gsk_log_text.see(tk.END)
+            return
         if hasattr(self, "log_text"):
             self.log_text.insert(tk.END, line)
             self.log_text.see(tk.END)
