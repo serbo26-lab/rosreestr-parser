@@ -1383,7 +1383,7 @@ def gsk_candidate_match_reason(row_text: str, cad: str, *, city: str, name: str,
 
 
 def build_gsk_search_addresses(city: str, name: str, number: str, try_variants: bool = False) -> list[str]:
-    key = gsk_name_key(name)
+    key = re.sub(rf"^{GSK_ORG_RE}(?!\w)\s*", "", name.strip(), flags=re.I).strip(" «»\"'.,").strip()
     base = f"{city} {name} {number}".strip()
     if not try_variants:
         return [base]
