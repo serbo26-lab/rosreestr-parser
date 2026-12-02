@@ -688,7 +688,7 @@ def extract_house_no(address: str) -> str:
 
 def extract_street_name(address: str) -> str:
     """Извлекает название улицы для строгого сравнения: название А != название Б."""
-    t = normalize_text(address)
+    t = normalize_address_markers(address)
     # Берём текст между маркером улицы и домом/квартирой/помещением.
     m = re.search(r"(?:^|[,\s])(?:ул\.?|улица)\s+(.+?)(?=\s*,?\s*(?:д\.?|дом|кв\.?|квартира|пом\.?|помещение|№)\b|$)", t, re.I)
     if not m:
@@ -1031,15 +1031,26 @@ def numbered_candidate_priority(row_text: str, expected_flat: str, search_house_
 
 
 def _clean_place_name(value: Any) -> str:
-    s = normalize_text(value)
+    s = normalize_address_markers(value)
     s = re.sub(r"^[\s,]*(?:г\.?|город|п\.?|пос\.?|поселок|посёлок|с\.?|село|д\.?|деревня|станица|ст-ца)\s+", "", s, flags=re.I)
     s = re.sub(r"\s+", " ", s).strip(" ,.")
     return s
 
 
+def normalize_address_markers(address: Any) -> str:
+    """Normalize spaces after dotted address abbreviations, without changing names."""
+    t = normalize_text(address)
+    # Do not split compound abbreviations such as г.о. or с.т.
+    return re.sub(
+        r"(?<![\w.])(?:г|п|пос|с|д|ул|пер|просп|кв|пом|уч)\.(?=[а-яa-zё0-9])"
+        r"(?![а-яa-zё]\.)",
+        lambda m: m.group(0) + " ", t, flags=re.I,
+    )
+
+
 def extract_explicit_settlement(address: Any) -> str:
     """Достаёт населённый пункт из адреса по явным маркерам: г/город/село/посёлок."""
-    t = normalize_text(address)
+    t = normalize_address_markers(address)
     if not t:
         return ""
     pattern = (
@@ -1228,11 +1239,12 @@ def extract_snt_plot_number(address_or_row: Any) -> str:
     """
     raw = str(address_or_row or "")
     raw = re.sub(r"\b\d{2}:\d{2}:\d{3,}:\d+\b", " ", raw)
-    t = normalize_text(raw).replace("ё", "е")
+    t = normalize_address_markers(raw).replace("ё", "е")
 
     pattern_value = r"([0-9]+[а-яa-z]?(?:\s*[-/]\s*[0-9а-яa-z]+)?)"
     patterns = [
         rf"(?:земельный\s+участок|участок|уч\.?)\s*№?\s*{pattern_value}\b",
+        rf"(?<!\w)садовый\s+дом(?:ик)?\s*№?\s*{pattern_value}(?![\w/-])",
         rf"(?:уч\s*-\s*к\.?|уч-к\.?|учк)\s*№?\s*{pattern_value}\b",
         rf"(?:д\.?|дом)\s*№?\s*{pattern_value}\b",
         rf"(?:^|[\s,])№\s*{pattern_value}\b",
