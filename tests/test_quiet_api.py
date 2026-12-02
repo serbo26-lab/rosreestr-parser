@@ -714,16 +714,25 @@ class TestQuietUnnumbered(unittest.TestCase):
             with self.subTest(addr=addr):
                 self.assertFalse(app.quiet_unnumbered_address_matches(self.HOUSE, addr, strict_street=False, strict_house=True))
 
+    def test_land_number_marker_and_exact_house_suffix(self):
+        plot = self.HOUSE.replace("д. 42", "з/у 42")
+        self.assertTrue(app.quiet_unnumbered_address_matches(self.HOUSE, plot, strict_street=True, strict_house=True, land=True))
+        self.assertFalse(app.quiet_unnumbered_address_matches(self.HOUSE, plot, strict_street=True, strict_house=True))
+        self.assertFalse(app.quiet_unnumbered_address_matches(self.HOUSE, plot.replace("42", "420"), strict_street=False, strict_house=True, land=True))
+        self.assertFalse(app.quiet_unnumbered_address_matches(self.HOUSE, self.HOUSE.replace("42", "42-1"), strict_street=False, strict_house=True))
+        self.assertTrue(app.quiet_unnumbered_address_matches(self.HOUSE, self.HOUSE.replace("42", "№42"), strict_street=True, strict_house=True))
+
     def test_one_search_routes_all_types_and_preserves_shares(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             w = self.worker(root)
-            land = self.payload(C2, "002001001000")
+            land_address = self.HOUSE.replace("д. 42", "з/у 42")
+            land = self.payload(C2, "002001001000", address=land_address)
             land["elements"][0]["permittedUseByDoc"] = "Для макета"
             room = self.payload(C1)
             room["elements"][0]["rights"] = [right("1/4"), right("3/4", R2)]
             w.quiet_request = Mock(side_effect=[
-                [self.search(C1), self.search(C2, "PARCEL"), self.search(self.C3, "OKS"),
+                [self.search(C1), self.search(C2, "PARCEL", address=land_address), self.search(self.C3, "OKS"),
                  self.search(self.C4, actual=False), self.search(C1), self.search("00:00:000000:1005", address=self.HOUSE + ", кв 8")],
                 room, land, self.payload(self.C3, "002001002000")])
             w.run_quiet_unnumbered_stage()

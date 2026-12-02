@@ -2700,16 +2700,25 @@ def quiet_api_right(record: Any) -> RightInfo | None:
                      api_share=share, share_source=source, api_ownership_form=form)
 
 
-def quiet_unnumbered_address_matches(house: str, address: str, *, strict_street: bool, strict_house: bool) -> bool:
+def quiet_unnumbered_address_matches(house: str, address: str, *, strict_street: bool, strict_house: bool, land: bool = False) -> bool:
     # Work with the address itself, not the search text with an appended KN.
-    if not address or has_unit_marker(address):
+    if not address:
+        return False
+    if land:
+        # The land search/card can use "з/у" in place of the house marker.
+        # This does not relax the required match of street, locality or number.
+        address = re.sub(r"(?i)(?:^|(?<=[\s,]))(?:з\s*/\s*у\.?|земельный\s+участок|участок)\s*№?\s*(?=\d)", "д. ", address)
+    # A number sign belonging to the house is not an apartment marker.
+    address = re.sub(r"(?i)((?:^|[\s,])(?:д\.?|дом)\s*)№\s*(?=\d)", r"\1", address)
+    house = re.sub(r"(?i)((?:^|[\s,])(?:д\.?|дом)\s*)№\s*(?=\d)", r"\1", house)
+    if has_unit_marker(address):
         return False
     def house_no(value: str) -> str:
-        explicit = extract_house_no(value)
+        explicit = re.search(r"(?:^|[\s,])(?:д\.?|дом)[\s.№:]*([0-9]+(?:[/-][0-9]+)*[а-яa-z]?)(?=$|[\s,.;])", normalize_text(value), re.I)
         if explicit:
-            return explicit
+            return explicit.group(1).upper()
         tail = normalize_text(value).rsplit(",", 1)[-1].strip()
-        return tail.upper() if re.fullmatch(r"[0-9]+(?:/[0-9]+)?[а-яa-z]?", tail, re.I) else ""
+        return tail.upper() if re.fullmatch(r"[0-9]+(?:[/-][0-9]+)*[а-яa-z]?", tail, re.I) else ""
     expected = house_no(house)
     if not expected or house_no(address) != expected:
         return False
@@ -2759,7 +2768,7 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
                  "FLAT": {"002001003000", "002001009000"}}
         if str(obj.get("objType")) not in kinds.get(candidate.get("api_type"), set()):
             raise QuietApiError("API без номера: вид объекта не совпадает с выдачей.")
-        if not quiet_unnumbered_address_matches(search_address, address, strict_street=strict_street, strict_house=strict_house):
+        if not quiet_unnumbered_address_matches(search_address, address, strict_street=strict_street, strict_house=strict_house, land=candidate.get("api_type") == "PARCEL"):
             raise QuietApiError("API без номера: адрес карточки не подтверждает объект дома без номера.")
     elif not address_matches(search_address, address, flat, strict_street=strict_street,
                              strict_house=strict_house, allow_unit_without_marker=False):
@@ -6679,7 +6688,7 @@ class ParserWorker(threading.Thread):
                 raise StopRequested("Остановка при обработке объектов без номеров")
             cad = row["cad"]
             address = row["text"].removesuffix(" " + cad)
-            if not quiet_unnumbered_address_matches(house, address, strict_street=strict_street, strict_house=strict_house):
+            if not quiet_unnumbered_address_matches(house, address, strict_street=strict_street, strict_house=strict_house, land=row["api_type"] == "PARCEL"):
                 self.excel.append_search_result(house, ".", cad, row["text"], "Отклонён", "Не объект этого дома без номера")
                 self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
                 continue
