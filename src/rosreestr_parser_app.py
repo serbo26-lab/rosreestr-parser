@@ -10888,7 +10888,6 @@ class App(tk.Tk):
             widget = self._parser_logs.get(footer)
             if widget is None or not outer.winfo_ismapped() or outer.winfo_height() <= 1:
                 continue
-            line = int(widget.tk.call("font", "metrics", widget.cget("font"), "-linespace"))
             minimum = 3 if outer.winfo_height() < 740 else 5
             if int(widget.cget("height")) != minimum:
                 widget.configure(height=minimum)
@@ -10903,7 +10902,9 @@ class App(tk.Tk):
             limit = max(1, outer.winfo_height() - reserve)
             target = min(content.winfo_reqheight() + hbar, limit)
             if widget._expanded_log:
-                target = min(target, max(220, limit - (12 - minimum) * line))
+                # Explicit expansion must increase the log relative to its
+                # automatic size, even if the form already fits comfortably.
+                target = min(target, max(80, target // 2))
             target = max(1, target)
             if int(viewport.cget("height")) != target:
                 viewport.configure(height=target)
