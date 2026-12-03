@@ -212,6 +212,25 @@ class TestQuietTransport(unittest.TestCase):
 
 
 class TestQuietExcel(unittest.TestCase):
+    def test_not_found_is_not_an_error(self):
+        w = worker_shell()
+        w.excel = Mock()
+        w.quiet_request = Mock(return_value=[])
+        w.process_flat("8", QUERY)
+        self.assertEqual(w.metrics["Не найдено"], 1)
+        self.assertEqual(w.metrics.get("Ошибок", 0), 0)
+        self.assertEqual(w.excel.append_error.call_args.args[2], "Не найдено")
+
+    def test_unconfirmed_share_count_matches_disputed_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = worker_shell()
+            w.excel = app.ExcelOutput(Path(tmp) / "absent.xlsx", Path(tmp) / "result.xlsx", w.log, export_format="burmistr")
+            w.write_object_rows(parse(card(rights=[])))
+            self.assertEqual(w.metrics["Спорных результатов"], 1)
+            self.assertEqual(w.excel.disputed_ws.max_row - 1, 1)
+            self.assertEqual(w.excel.ws["E2"].value, ".")
+            self.assertEqual(w.metrics.get("Ошибок", 0), 0)
+
     def write(self, folder, rights):
         w = worker_shell()
         path = folder / "synthetic_api.xlsx"
@@ -402,6 +421,9 @@ class TestQuietInactiveEmptyCard(unittest.TestCase):
         w.write_object_rows.assert_not_called()
         self.assertEqual(w.metrics["Неактуальных КН без карточки API"], 1)
         self.assertEqual(w.excel.append_error.call_args.args[2], "Пропущено")
+        self.assertEqual(w.metrics["Номеров пропущено (только погашенные объекты)"], 1)
+        self.assertEqual(w.metrics.get("Ошибок", 0), 0)
+        self.assertEqual(w.metrics.get("Не найдено", 0), 0)
 
 
 
@@ -739,6 +761,8 @@ class TestQuietUnnumbered(unittest.TestCase):
             self.assertEqual(w.quiet_request.call_count, 4)
             self.assertEqual(w.quiet_request.call_args_list[0].args[0], app.QUIET_SEARCH_PATH)
             self.assertEqual(w.metrics["Карточек без номеров API записано"], 3)
+            self.assertEqual(w.metrics["Отклонённых строк поиска"], 1)
+            self.assertEqual(w.excel.rejected_ws.max_row - 1, 1)
             self.assertEqual(w.metrics["Зданий/участков"], 2)
             self.assertEqual(w.done_units, {"__UNNUMBERED__"})
             wb = load_workbook(w.excel.output_path)
