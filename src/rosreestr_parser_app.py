@@ -10659,6 +10659,12 @@ class App(tk.Tk):
                           background=bg, foreground=fg, disabledforeground=fg,
                           activebackground="#DCE9FF" if active else "#F4F6FA",
                           activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
+        if hasattr(self, "_visual_speed_frame"):
+            frame = self._visual_speed_frame
+            if selected and frame.winfo_manager():
+                frame.pack_forget()
+            elif not selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X)
         if hasattr(self, "_api_speed_frame"):
             frame = self._api_speed_frame
             if selected and not frame.winfo_manager():
@@ -10728,6 +10734,12 @@ class App(tk.Tk):
                           background=bg, foreground=fg, disabledforeground=fg,
                           activebackground="#DCE9FF" if active else "#F4F6FA",
                           activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
+        if hasattr(self, "_snt_visual_speed_frame"):
+            frame = self._snt_visual_speed_frame
+            if selected and frame.winfo_manager():
+                frame.pack_forget()
+            elif not selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X)
         if hasattr(self, "_snt_api_speed_frame"):
             frame = self._snt_api_speed_frame
             if selected and not frame.winfo_manager():
@@ -11037,7 +11049,7 @@ class App(tk.Tk):
 
         settings_group[0].pack(fill=tk.X, pady=(3, 0))
         manual_speed, _toggle_speed = self._make_collapsible_section(settings_group, "Ручные настройки скорости", visible=False)
-        speed_grid = ttk.Frame(manual_speed)
+        speed_grid = self._visual_speed_frame = ttk.Frame(manual_speed)
         speed_grid.pack(fill=tk.X)
         option_fields = [
             ("Мин. задержка, сек", "pause_min_seconds"),
@@ -11909,7 +11921,7 @@ class App(tk.Tk):
 
         settings_group[0].pack(fill=tk.X, pady=(3, 0))
         manual_speed, _toggle_snt_speed = self._make_collapsible_section(settings_group, "Ручные настройки скорости", visible=False)
-        speed_grid = ttk.Frame(manual_speed)
+        speed_grid = self._snt_visual_speed_frame = ttk.Frame(manual_speed)
         speed_grid.pack(fill=tk.X)
         snt_speed_fields = [
             ("Мин. задержка, сек", "pause_min_seconds"),
