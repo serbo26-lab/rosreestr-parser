@@ -2631,6 +2631,43 @@ def quiet_limit_delay(cfg: dict[str, Any], hits: int, retry_after: int | None) -
     return max(delay, retry_after or 0)
 
 
+class QuietLimitWait:
+    """One optional manual check within the original monotonic waiting period."""
+
+    def __init__(self, delay: float, retry_after: int | None, interval: float):
+        now = time.monotonic()
+        self.deadline = now + delay
+        self.not_before = now + max(interval, retry_after or 0)
+        self._lock = threading.Lock()
+        self.used = False
+        self.pending = False
+
+    def snapshot(self) -> tuple[int, bool]:
+        with self._lock:
+            now = time.monotonic()
+            return (max(0, math.ceil(self.deadline - now)),
+                    not self.used and self.not_before <= now < self.deadline)
+
+    def request(self) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            if self.used or not self.not_before <= now < self.deadline:
+                return False
+            self.used = self.pending = True
+            return True
+
+    def consume(self) -> bool:
+        with self._lock:
+            pending = self.pending
+            self.pending = False
+            return pending and time.monotonic() < self.deadline
+
+    def extend_for_server(self, retry_after: int | None) -> None:
+        with self._lock:
+            if retry_after is not None:
+                self.deadline = max(self.deadline, time.monotonic() + retry_after)
+
+
 class QuietApiStats:
     """Per-run aggregates only; never retain raw requests, identifiers or headers."""
 
@@ -6357,6 +6394,8 @@ class ParserWorker(threading.Thread):
         self.pause_event = pause_event
         self.stop_event = stop_event
         self.shutdown_event = threading.Event()
+        self._quiet_limit_wait: QuietLimitWait | None = None
+        self._quiet_probe_consumed = False
         self._task_stopped = False
         self.playwright = None
         self.context = None
@@ -6417,11 +6456,17 @@ class ParserWorker(threading.Thread):
         """Сон, который уважает Пауза/Стоп. Возвращает False при Stop."""
         clock = time.monotonic if monotonic_clock else time.time
         end = clock() + max(0.0, float(seconds))
+        state = getattr(self, "_quiet_limit_wait", None) if monotonic_clock and reason == "Ожидание снятия лимита Росреестра" else None
+        if state is not None:
+            end = state.deadline
         next_log = clock() + log_every
         while clock() < end:
             if not self.wait_control():
                 return False
             now = clock()
+            if state is not None and state.consume():
+                self._quiet_probe_consumed = True
+                return True
             if reason and now >= next_log:
                 left = int(max(0, end - now))
                 self.log(f"  {reason}: осталось примерно {left} сек.")
@@ -8495,6 +8540,8 @@ class ParserWorker(threading.Thread):
         transient_retries = max(0, min(2, int(self.cfg.get("retry_count", 3)) - 1))
         limit_hits = transient_hits = 0
         auto_retry = False
+        limit_wait = None
+        manual_probe = False
         while True:
             try:
                 payload = self._quiet_request_once(path, params, auto_retry=auto_retry)
@@ -8502,6 +8549,8 @@ class ParserWorker(threading.Thread):
                     self.log("  API: ответ получен, продолжаю текущий номер.")
                 return payload
             except QuietApiManualAction as e:
+                limit_wait = None
+                manual_probe = False
                 started = time.monotonic()
                 try:
                     if not self.wait_manual_continue(str(e)):
@@ -8511,16 +8560,28 @@ class ParserWorker(threading.Thread):
                 auto_retry = False  # explicit user action, not an automatic access retry
                 continue
             except QuietApiTemporaryError as e:
-                if isinstance(e, QuietApiRateLimit):
+                if manual_probe and limit_wait is not None:
+                    # Preserve the original deadline, extending it only if the
+                    # service specifies a fresh mandatory wait.
+                    if isinstance(e, QuietApiRateLimit):
+                        self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
+                    else:
+                        self.metrics["Временных ошибок API"] = self.metrics.get("Временных ошибок API", 0) + 1
+                    limit_wait.extend_for_server(e.retry_after)
+                    delay = max(0.0, limit_wait.deadline - time.monotonic())
+                    reason = "Ожидание снятия лимита Росреестра"
+                    category = "limit"
+                    attempt = "ручная проверка не удалась, исходный отсчёт сохранён"
+                elif isinstance(e, QuietApiRateLimit):
                     limit_hits += 1
                     self.metrics["Лимитов Росреестра"] = self.metrics.get("Лимитов Росреестра", 0) + 1
                     delay = quiet_limit_delay(self.cfg, limit_hits, e.retry_after)
                     reason = "Ожидание снятия лимита Росреестра"
                     category = "limit"
-                    # The service asks to try later. Do not send requests while waiting.
-                    # There is no queue-ending count for explicit temporary limits.
+                    limit_wait = QuietLimitWait(delay, e.retry_after, quiet_api_interval(self.cfg))
                     attempt = f"повтор {limit_hits}"
                 else:
+                    limit_wait = None
                     transient_hits += 1
                     self.metrics["Временных ошибок API"] = self.metrics.get("Временных ошибок API", 0) + 1
                     if transient_hits > transient_retries:
@@ -8531,9 +8592,17 @@ class ParserWorker(threading.Thread):
                     category = "transient"
                     attempt = f"повтор {transient_hits}/{transient_retries}"
                 self.log(f"  {e} {reason}: {int(delay)} сек.; {attempt}.")
-                if not self.quiet_wait(delay, category, reason=reason):
-                    raise StopRequested("Остановка во время ожидания API") from None
-                auto_retry = True
+                self._quiet_probe_consumed = False
+                self._quiet_limit_wait = limit_wait if category == "limit" else None
+                try:
+                    if not self.quiet_wait(delay, category, reason=reason):
+                        raise StopRequested("Остановка во время ожидания API") from None
+                    manual_probe = self._quiet_probe_consumed
+                finally:
+                    self._quiet_limit_wait = None
+                auto_retry = not manual_probe
+                if manual_probe:
+                    self.log("  API: ручная проверка текущего запроса.")
 
     def _quiet_request_once(self, path: str, params: dict[str, Any], *, auto_retry: bool = False) -> Any:
         """Same-origin sequential read-only calls inside the existing manually authorized page."""
@@ -9986,6 +10055,7 @@ class App(tk.Tk):
         self._page_footers = {}
         self._parser_layouts = {}
         self._parser_logs = {}
+        self._limit_rows = {}
 
         def nav(index: int, title: str, *, inset: bool = False) -> None:
             button = ttk.Button(sidebar, text=title, style="Nav.TButton",
@@ -12794,6 +12864,13 @@ class App(tk.Tk):
         widget._expanded_log = False
         self._parser_logs[parent] = widget
 
+        limit_row = ttk.Frame(parent)
+        limit_text = tk.StringVar(value="")
+        ttk.Label(limit_row, textvariable=limit_text).pack(side=tk.LEFT)
+        limit_button = ttk.Button(limit_row, text="Проверить сейчас", command=self._check_limit_now)
+        limit_button.pack(side=tk.RIGHT)
+        self._limit_rows[mode] = (limit_row, limit_text, limit_button, panel)
+
         def toggle_log_height():
             widget._expanded_log = not widget._expanded_log
             expand_button.configure(text="Авторазмер лога" if widget._expanded_log else "Развернуть лог")
@@ -13420,6 +13497,37 @@ class App(tk.Tk):
         except Exception as e:
             self.log(f"Не удалось применить настройки к текущей задаче: {e}")
 
+    def _check_limit_now(self) -> None:
+        worker = self.worker
+        if not worker or worker.stop_event.is_set() or not worker.pause_event.is_set():
+            return
+        state = getattr(worker, "_quiet_limit_wait", None)
+        if state is not None and state.request():
+            self._refresh_limit_rows()
+
+    def _refresh_limit_rows(self) -> None:
+        worker = self.worker
+        state = None
+        mode = ""
+        if worker and worker.is_alive() and not worker.stop_event.is_set():
+            state = getattr(worker, "_quiet_limit_wait", None)
+            mode = "gsk" if worker.cfg.get("_gsk_mode") else ("snt" if worker.is_snt_mode() else "oss")
+        for key, (row, label, button, panel) in self._limit_rows.items():
+            visible = state is not None and key == mode
+            if visible:
+                left, allowed = state.snapshot()
+                minutes, seconds = divmod(left, 60)
+                value = f"До повторного запроса: {minutes:02d}:{seconds:02d}"
+                if label.get() != value:
+                    label.set(value)
+                button.configure(state="normal" if allowed and worker.pause_event.is_set() else "disabled")
+                if not row.winfo_manager():
+                    row.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0), before=panel)
+                    self.adjust_log_heights()
+            elif row.winfo_manager():
+                row.pack_forget()
+                self.adjust_log_heights()
+
     def refresh_action_buttons(self) -> None:
         """Обновляет подписи и доступность кнопок Старт/Пауза/Стоп."""
         worker_active = bool(self.worker and self.worker.is_alive())
@@ -13620,6 +13728,7 @@ class App(tk.Tk):
             self.log(f"Не удалось показать вопрос о закрытии браузера: {e}")
 
         self.refresh_action_buttons()
+        self._refresh_limit_rows()
         self.after(200, self._drain_log_queue)
 
 
