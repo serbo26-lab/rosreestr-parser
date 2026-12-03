@@ -10102,8 +10102,8 @@ class App(tk.Tk):
                   foreground=[("disabled", "#8491A2"), ("!disabled", surface)],
                   bordercolor=[("disabled", border), ("focus", "#173E99"), ("!disabled", accent)])
         style.configure("Section.TButton", anchor="w", padding=(8, 3))
-        style.configure("Open.Section.TButton", background=soft, foreground="#1746A2",
-                        bordercolor=border, lightcolor=soft, darkcolor=soft,
+        style.configure("Open.Section.TButton", background="#DCE9FF", foreground="#1746A2",
+                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
                         font=("Segoe UI", 9, "bold"))
         style.map("Open.Section.TButton",
                   background=[("pressed", "#C6DAFA"), ("active", "#CFE1FF")])
