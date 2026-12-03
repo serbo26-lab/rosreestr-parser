@@ -1221,6 +1221,57 @@ class TestQuietSnt(unittest.TestCase):
             self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 1, 20), [])
 
 
+    def test_snt_output_default_migration_preserves_custom_paths(self):
+        default = "output/snt/result.xlsx"
+        self.assertEqual(app.DEFAULT_CONFIG["snt_output_path"], default)
+        for old in ("output/result.xlsx", r"output\result.xlsx", "", None):
+            cfg = app.sanitize_loaded_config({"snt_output_path": old, "output_path": "output/result.xlsx"})
+            self.assertEqual(cfg["snt_output_path"], default)
+            self.assertEqual(cfg["output_path"], "output/result.xlsx")
+        self.assertEqual(app.sanitize_loaded_config({})["snt_output_path"], default)
+        self.assertEqual(app.sanitize_loaded_config({"snt_output_path": "custom/results.xlsx"})["snt_output_path"], "custom/results.xlsx")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom = str(root / "output" / "result.xlsx")
+            self.assertEqual(app.sanitize_loaded_config({"snt_output_path": custom})["snt_output_path"], custom)
+
+    def test_new_snt_results_and_legacy_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default = root / app.DEFAULT_CONFIG["snt_output_path"]
+            for quiet in (False, True):
+                cfg = {"parser_mode": "snt", "snt_quiet_api_mode": quiet,
+                       "snt_city": self.CITY, "snt_name": self.NAME}
+                new, append = app.select_snt_output_path(default, cfg, {}, "Synthetic", 1, 10)
+                self.assertEqual(new.parent, root / "output" / "snt")
+                self.assertFalse(append)
+                old = root / "output" / ("synthetic_quiet.xlsx" if quiet else "synthetic.xlsx")
+                x = app.ExcelOutput(root / "absent.xlsx", old, Mock(), export_format="snt")
+                if quiet:
+                    x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+                x.save()
+                previous = {"output_path": str(old)}
+                self.assertEqual(app.select_snt_output_path(default, cfg, previous, "Synthetic", 1, 10), (old, True))
+                self.assertEqual(app.select_snt_output_path(old, dict(cfg, snt_recheck_not_found=True), {}, "Synthetic", 1, 10), (old, True))
+
+    def test_snt_range_extension_accepts_legacy_default_folder_only(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_result = root / "output" / "synthetic_quiet.xlsx"
+            x = app.ExcelOutput(root / "absent.xlsx", old_result, Mock(), export_format="snt")
+            x.wb.properties.identifier = app.SNT_QUIET_WORKBOOK_MARKER
+            x.save()
+            cfg = {"parser_mode": "snt", "snt_quiet_api_mode": True, "snt_city": self.CITY,
+                   "snt_name": self.NAME, "output_path": app.DEFAULT_CONFIG["snt_output_path"]}
+            checkpoint = app.snt_progress_path(root, cfg, 1, 10)
+            checkpoint.parent.mkdir()
+            state = {"start_flat": 1, "end_flat": 10, "address_prefix": f"{self.CITY} {self.NAME}",
+                     "output_path": str(old_result), "done_units": ["8"]}
+            checkpoint.write_text(json.dumps(state), encoding="utf-8")
+            self.assertEqual(app.quiet_snt_extension_candidates(root, cfg, 1, 20), [(checkpoint, state)])
+            self.assertEqual(app.quiet_snt_extension_candidates(root, dict(cfg, output_path="custom/result.xlsx"), 1, 20), [])
+
     def test_old_snt_settings_migrate_then_remain_independent(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
