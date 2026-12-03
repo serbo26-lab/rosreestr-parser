@@ -10679,10 +10679,15 @@ class App(tk.Tk):
                         f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
                 color = "#555555"
         else:
-            hint = "Видимый браузер; имитация ручного поиска."
+            hint = ""
             color = "#555555"
         self._transport_hint_var.set(hint)
         self._transport_hint_label.configure(foreground=color)
+        if hint:
+            if not self._transport_hint_label.winfo_manager():
+                self._transport_hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
+        else:
+            self._transport_hint_label.pack_forget()
 
     def _build_snt_transport_switch(self, parent) -> None:
         self._build_transport_switch(parent, snt=True)
@@ -10733,10 +10738,15 @@ class App(tk.Tk):
                     f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
             color = "#555555"
         else:
-            hint = "Видимый браузер; имитация ручного поиска."
+            hint = ""
             color = "#555555"
         self._snt_transport_hint_var.set(hint)
         self._snt_transport_hint_label.configure(foreground=color)
+        if hint:
+            if not self._snt_transport_hint_label.winfo_manager():
+                self._snt_transport_hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
+        else:
+            self._snt_transport_hint_label.pack_forget()
 
     def _refresh_oss_mode_ui(self, *_args) -> None:
         mode_label = getattr(self, "parser_mode_var", tk.StringVar(value="Реестр для ОСС")).get()
