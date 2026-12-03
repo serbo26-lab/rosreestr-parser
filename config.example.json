@@ -20,6 +20,7 @@
   "try_address_variants": false,
   "quiet_api_mode": false,
   "snt_quiet_api_mode": false,
+  "snt_output_path": "output/snt/result.xlsx",
   "snt_pause_preset": "Обычно",
   "snt_pause_min_seconds": 3,
   "snt_pause_max_seconds": 7,
