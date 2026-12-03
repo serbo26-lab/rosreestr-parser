@@ -3085,20 +3085,21 @@ def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, 
     quiet = quiet_api_enabled(cfg)
     recheck = bool(cfg.get("snt_recheck_not_found"))
     gsk = bool(cfg.get("_gsk_mode"))
+    mode = "ГСК" if gsk else "СНТ"
     previous = Path(str(progress["output_path"])) if cfg.get("resume_enabled", True) and progress.get("output_path") else None
     if recheck or (previous is not None and previous.is_file()):
         selected = path if recheck else previous
         if not selected.is_file() or not snt_workbook_matches_transport(selected, quiet, gsk=gsk):
-            raise QuietApiError("СНТ: прежний Excel не соответствует выбранному способу парсинга.")
+            raise QuietApiError(f"{mode}: прежний Excel не соответствует выбранному способу парсинга.")
         return selected, True
     auto = bool(cfg.get("auto_output_filename", True))
     if auto:
         path = build_auto_output_path(path, address_prefix, start, end)
         if path.exists():
-            raise QuietApiError("СНТ: не удалось подобрать свободное имя результата.")
+            raise QuietApiError(f"{mode}: не удалось подобрать свободное имя результата.")
     elif path.exists():
         if not path.is_file():
-            raise QuietApiError("СНТ: вместо Excel выбрана папка.")
+            raise QuietApiError(f"{mode}: вместо Excel выбрана папка.")
         compatible = snt_workbook_matches_transport(path, quiet, gsk=gsk)
         if gsk and not compatible:
             raise QuietApiError("ГСК: выбран Excel другого режима. Укажите отдельный файл ГСК.")
@@ -3110,7 +3111,7 @@ def select_snt_output_path(path: Path, cfg: dict[str, Any], progress: dict[str, 
         stem = path.stem if re.search(r"_quiet(?:_\d+)?$", path.stem, re.I) else path.stem + "_quiet"
         selected = unique_path(path.with_name(stem + path.suffix))
         if selected.exists():
-            raise QuietApiError("СНТ: не удалось подобрать свободное имя результата.")
+            raise QuietApiError(f"{mode}: не удалось подобрать свободное имя результата.")
         return selected, False
     return path, False
 
@@ -3168,7 +3169,7 @@ def quiet_snt_scalar(value: Any) -> str:
     if value is None or value == "":
         return ""
     if type(value) not in (str, int, float) or (type(value) is float and not math.isfinite(value)):
-        raise QuietApiError("API СНТ: неизвестный формат поля карточки.")
+        raise QuietApiError("API: неизвестный формат поля карточки.")
     return str(value)
 
 
@@ -3180,34 +3181,35 @@ def quiet_snt_label(value: Any, dictionary: dict[str, str]) -> str:
 def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: str,
                    name: str, quarters: list[str], gsk: bool = False) -> ObjectInfo:
     """Land and inactive cards are mandatory; a missing card is not not-found."""
+    mode = "ГСК" if gsk else "СНТ"
     if not isinstance(payload, dict) or type(payload.get("count")) is not int or payload["count"] != 1:
-        raise QuietApiError("API СНТ: карточка не получена полностью, участок не завершён.")
+        raise QuietApiError(f"API {mode}: карточка не получена полностью, номер не завершён.")
     elements = payload.get("elements")
     if not isinstance(elements, list) or len(elements) != 1 or not isinstance(elements[0], dict):
-        raise QuietApiError("API СНТ: неизвестная структура карточки.")
+        raise QuietApiError(f"API {mode}: неизвестная структура карточки.")
     obj = elements[0]
     if obj.get("cadNumber") != candidate.get("cad"):
-        raise QuietApiError("API СНТ: кадастровый номер карточки не совпал.")
+        raise QuietApiError(f"API {mode}: кадастровый номер карточки не совпал.")
     status = obj.get("status")
     if status not in ("0", "1") or type(candidate.get("actual")) is not bool or (status == "1") != candidate["actual"]:
-        raise QuietApiError("API СНТ: статус карточки не подтверждён.")
+        raise QuietApiError(f"API {mode}: статус карточки не подтверждён.")
     code = str(obj.get("objType") or "")
     object_type = QUIET_OBJECT_TYPES.get(code)
     expected_kind = candidate.get("api_type")
     if not object_type or not ((expected_kind == "PARCEL" and code == "002001001000") or
                                (expected_kind == "OKS" and code in {"002001002000", "002001004000", "002001005000"})):
-        raise QuietApiError("API СНТ: вид объекта не совпадает с поисковой выдачей.")
+        raise QuietApiError(f"API {mode}: вид объекта не совпадает с поисковой выдачей.")
     address_data = obj.get("address")
     address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
     if not isinstance(address, str) or not address.strip():
-        raise QuietApiError("API СНТ: отсутствует читаемый адрес.")
+        raise QuietApiError(f"API {mode}: отсутствует читаемый адрес.")
     matcher = gsk_candidate_match_reason if gsk else snt_candidate_match_reason
     ok, _reason = matcher(address, obj["cadNumber"], city=city, name=name, plot_no=plot, quarters=quarters)
     if not ok:
-        raise QuietApiError("API СНТ: адрес карточки не совпал с заданием.")
+        raise QuietApiError(f"API {mode}: адрес карточки не совпал с заданием.")
     rights_data = obj.get("rights")
     if not isinstance(rights_data, list):
-        raise QuietApiError("API СНТ: не получен список прав.")
+        raise QuietApiError(f"API {mode}: не получен список прав.")
     rights = []
     for record in rights_data:
         right = quiet_api_right(record)
@@ -3215,7 +3217,7 @@ def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: 
             rights.append(right)
     area = quiet_snt_scalar(obj.get("area"))
     if area and burmistr_area_number(area) is None:
-        raise QuietApiError("API СНТ: некорректная площадь.")
+        raise QuietApiError(f"API {mode}: некорректная площадь.")
     fields = {
         "category": quiet_snt_label(obj.get("landCategory"), QUIET_LAND_CATEGORIES),
         "vri": quiet_snt_scalar(obj.get("permittedUseByDoc")),
@@ -3230,7 +3232,7 @@ def quiet_snt_card(payload: Any, candidate: dict[str, Any], plot: str, *, city: 
     if not fields["vri"] and obj.get("permittedUse"):
         codes = obj["permittedUse"]
         if not isinstance(codes, list):
-            raise QuietApiError("API СНТ: неизвестный формат разрешённого использования.")
+            raise QuietApiError(f"API {mode}: неизвестный формат разрешённого использования.")
         fields["vri"] = "; ".join(quiet_snt_label(v, {}) for v in codes)
     purpose = quiet_snt_label(obj.get("purpose"), {**QUIET_ROOM_PURPOSES, **QUIET_BUILDING_PURPOSES})
     return ObjectInfo(flat_no=plot, area=area or ".", cadastral_number=obj["cadNumber"],
@@ -5910,6 +5912,14 @@ class ExcelOutput:
         self.cad_only_ws = self._make_sheet("Кадастровые номера", cad_headers, {2: 55, 4: 24, 5: 80, 6: 24, 7: 55})
         self.full_info_ws = self._make_sheet("Все сведения карточки", full_headers, {2: 55, 3: 18, 4: 24, 5: 65, 6: 22, 8: 38, 9: 42, 10: 90})
 
+    def use_gsk_log_headers(self) -> None:
+        """Only diagnostic labels; result sheet schema stays compatible with resume."""
+        for ws in (self.err_ws, self.search_ws, self.rejected_ws, self.disputed_ws,
+                   self.cad_only_ws, self.full_info_ws):
+            for cell in ws[1]:
+                if cell.value == "Номер участка":
+                    cell.value = "Номер гаража"
+
     def _append_row(self, ws, row: list[Any]) -> None:
         row_idx = ws.max_row + 1
         for idx, val in enumerate(row, start=1):
@@ -6723,7 +6733,8 @@ class ParserWorker(threading.Thread):
             output_path, append_existing = select_snt_output_path(output_path, self.cfg, self.progress_state, address_prefix, start_flat, end_flat)
             if str(self.progress_state.get("output_path") or "") != str(output_path):
                 self.progress_state = {}
-            self.log(f"СНТ: {'продолжение/дозапись' if append_existing else 'новый результат'}: {output_path}")
+            mode = "ГСК" if self.cfg.get("_gsk_mode") else "СНТ"
+            self.log(f"{mode}: {'продолжение/дозапись' if append_existing else 'новый результат'}: {output_path}")
         else:
             if resume_enabled and self.progress_state.get("output_path") and Path(str(self.progress_state.get("output_path"))).exists():
                 output_path = Path(str(self.progress_state.get("output_path")))
@@ -6748,6 +6759,8 @@ class ParserWorker(threading.Thread):
                                  quiet_unnumbered_atomic=self.parser_mode() == "oss" and quiet_api_enabled(self.cfg) and self.cfg.get("include_unnumbered_house_objects", False))
         if self.is_snt_mode() and quiet_api_enabled(self.cfg):
             self.excel.wb.properties.identifier = GSK_QUIET_WORKBOOK_MARKER if self.cfg.get("_gsk_mode") else SNT_QUIET_WORKBOOK_MARKER
+            if self.cfg.get("_gsk_mode"):
+                self.excel.use_gsk_log_headers()
         elif self.is_snt_mode() and self.excel.wb.properties.identifier == SNT_QUIET_WORKBOOK_MARKER:
             self.excel.wb.properties.identifier = None
         self.run_started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
@@ -6844,7 +6857,8 @@ class ParserWorker(threading.Thread):
                 try:
                     self.write_run_summary(address_prefix, start_flat, end_flat)
                 except Exception as e:
-                    self.log(f"Не удалось выполнить сводку СНТ: {e}")
+                    mode = "ГСК" if self.cfg.get("_gsk_mode") else "СНТ"
+                    self.log(f"Не удалось выполнить сводку {mode}: {e}")
                 self.excel.save()
                 prefix = "Частичный результат тихого режима" if self._quiet_task_interrupted else "Готово"
                 self.log(f"{prefix}: {self.excel.output_path}")
@@ -7089,6 +7103,24 @@ class ParserWorker(threading.Thread):
             if self.is_snt_mode():
                 summary["Участков с неполными карточками"] = self.metrics.get("Участков с неполными карточками", 0)
             summary.update(self.quiet_stats().summary(int(self.metrics.get("Обработано участков СНТ за запуск" if self.is_snt_mode() else "Обработано номеров API за запуск", 0))))
+        if self.is_snt_mode() and self.cfg.get("_gsk_mode"):
+            labels = {
+                "Название товарищества": "Название гаражного кооператива",
+                "Диапазон участков": "Диапазон номеров гаражей",
+                "Дополнительные участки": "Дополнительные номера гаражей",
+                "Ручная очередь участков": "Ручная очередь номеров гаражей",
+                "Файл ручной очереди": "Файл ручной очереди номеров гаражей",
+                "Перебирать участки по диапазону": "Перебирать номера гаражей по диапазону",
+                "Записывать актуальные участки": "Записывать актуальные объекты",
+                "Записывать погашенные участки": "Записывать погашенные объекты",
+                "Добавлять не найденные участки": "Добавлять номера без найденных объектов",
+                "Участков в диапазоне": "Номеров гаражей в очереди",
+                "Не найдено участков за запуск": "Номеров без найденных объектов за запуск",
+                "Спорных участков за запуск": "Спорных результатов за запуск",
+                "Участков с неполными карточками": "Номеров гаражей с неполными карточками",
+                "Не найдено участков, уникально": "Номеров без найденных объектов, уникально",
+            }
+            summary = {labels.get(key, key): value for key, value in summary.items()}
         self.excel.write_summary(summary)
 
     def detect_captcha(self) -> bool:
@@ -7549,8 +7581,10 @@ class ParserWorker(threading.Thread):
         assert self.excel is not None
         city = str(self.cfg.get("snt_city") or "").strip()
         name = str(self.cfg.get("snt_name") or "").strip()
+        gsk = bool(self.cfg.get("_gsk_mode"))
+        mode = "ГСК" if gsk else "СНТ"
         if not city or not name:
-            self.log("Режим СНТ: заполните город и название товарищества.")
+            self.log(f"Режим {mode}: заполните город и название " + ("гаражного кооператива." if gsk else "товарищества."))
             return
 
         search_numbered = bool(self.cfg.get("search_numbered_units", True))
@@ -7564,12 +7598,12 @@ class ParserWorker(threading.Thread):
         )
         self.metrics["Заданий всего"] = len(unit_queue)
         self.metrics["Участков в диапазоне"] = len(unit_queue)
-        self.log(f"Режим СНТ: {city} / {name}. Участков в очереди: {len(unit_queue)}.")
+        self.log(f"Режим {mode}: {city} / {name}. {'Номеров гаражей' if gsk else 'Участков'} в очереди: {len(unit_queue)}.")
         quarters = parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")
         if quarters:
             self.log("  Фильтр кадастровых кварталов: " + "; ".join(quarters))
         if not unit_queue:
-            self.log("Очередь участков пустая.")
+            self.log("Очередь номеров гаражей пустая." if gsk else "Очередь участков пустая.")
             return
 
         if quiet_api_enabled(self.cfg):
@@ -7622,6 +7656,8 @@ class ParserWorker(threading.Thread):
         self.processed_cadastrals = saved_cadastrals
 
     def process_quiet_snt_queue(self, unit_queue: list[str], city: str, name: str) -> None:
+        gsk = bool(self.cfg.get("_gsk_mode"))
+        mode = "ГСК" if gsk else "СНТ"
         stats = self.quiet_stats()
         stats.queue_started = time.monotonic()
         self.metrics["Временных ошибок API"] = 0
@@ -7638,7 +7674,7 @@ class ParserWorker(threading.Thread):
                 if self.cfg.get("resume_enabled", True) and self.cfg.get("skip_done_units", True) and key in self.done_units:
                     self.metrics["Пропущено как уже обработанные"] += 1
                     continue
-                self.log(f"[{idx}/{len(unit_queue)}] Ищу участок {plot}: {city} {name} (API)")
+                self.log(f"[{idx}/{len(unit_queue)}] Ищу {'объекты по номеру гаража' if gsk else 'участок'} {plot}: {city} {name} (API)")
                 try:
                     complete = self.process_quiet_snt_plot(str(plot))
                     # Save available rows and diagnostics before checkpointing.
@@ -7659,8 +7695,8 @@ class ParserWorker(threading.Thread):
                     interrupted = True
                     self.metrics["Остановок тихого режима"] += 1
                     self.metrics["Ошибок"] += 1
-                    reason = str(exc) if isinstance(exc, QuietApiError) else "Не удалось обработать или сохранить участок."
-                    self.log(f"Тихий СНТ остановлен: {reason} Текущий участок не отмечен завершённым.")
+                    reason = str(exc) if isinstance(exc, QuietApiError) else ("Не удалось обработать или сохранить объекты по номеру гаража." if gsk else "Не удалось обработать или сохранить участок.")
+                    self.log(f"Тихий {mode} остановлен: {reason} " + ("Текущий номер гаража" if gsk else "Текущий участок") + " не отмечен завершённым.")
                     self.excel.append_error(str(plot), f"{city} {name} {plot}", "Тихий режим остановлен", reason)
                     break
                 if idx < len(unit_queue) and not self.stop_event.is_set():
@@ -7675,13 +7711,14 @@ class ParserWorker(threading.Thread):
             stopped = interrupted or self.stop_event.is_set()
             self._quiet_task_interrupted = stopped or bool(pending)
             self.metrics["Статус очереди API"] = "Прервана" if stopped else "Не завершена: отсутствуют карточки" if pending else "Завершена"
-            self.log(f"Очередь СНТ API: всего {len(unit_queue)}, обработано {self.metrics['Обработано участков СНТ за запуск']}, пропущено {self.metrics['Пропущено как уже обработанные']}, неполных {pending}.")
+            self.log(f"Очередь {mode} API: всего {len(unit_queue)}, обработано {self.metrics['Обработано участков СНТ за запуск']}, пропущено {self.metrics['Пропущено как уже обработанные']}, неполных {pending}.")
 
     def process_quiet_snt_plot(self, plot_no: str) -> bool:
         city = str(self.cfg.get("snt_city") or "").strip()
         name = str(self.cfg.get("snt_name") or "").strip()
         quarters = parse_cadastral_quarters(self.cfg.get("snt_cadastral_quarters") or "")
         gsk = bool(self.cfg.get("_gsk_mode"))
+        mode = "ГСК" if gsk else "СНТ"
         builder = build_gsk_search_addresses if gsk else build_snt_search_addresses
         matcher = gsk_candidate_match_reason if gsk else snt_candidate_match_reason
         variants = builder(city, name, plot_no, try_variants=bool(self.cfg.get("snt_try_address_variants", False)))
@@ -7700,7 +7737,7 @@ class ParserWorker(threading.Thread):
                 ok, reason = matcher(row["text"], cad, city=city, name=name, plot_no=plot_no, quarters=quarters)
                 self.excel.append_search_result(search, plot_no, cad, row["text"], "Принят к открытию" if ok else "Отклонён", reason)
                 if not ok:
-                    self.excel.append_rejected(search, plot_no, cad, row["text"], "Отклонён в СНТ", reason)
+                    self.excel.append_rejected(search, plot_no, cad, row["text"], f"Отклонён в {mode}", reason)
                     self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
                     continue
                 if cad in seen:
@@ -7718,7 +7755,7 @@ class ParserWorker(threading.Thread):
                         else:
                             filtered = True
                         continue
-                    self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Вид объекта не земля или ОКС", cad)
+                    self.excel.append_disputed(search, plot_no, cad, row["text"], f"Не записано в {mode}", "Вид объекта не земля или ОКС", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     continue
                 redeemed = row["actual"] is False
@@ -7728,7 +7765,7 @@ class ParserWorker(threading.Thread):
                     continue
                 if row["api_type"] == "OKS" and not self.cfg.get("snt_write_buildings", True):
                     filtered = True
-                    self.excel.append_disputed(search, plot_no, cad, row["text"], "Не записано в СНТ", "Запись зданий выключена", cad)
+                    self.excel.append_disputed(search, plot_no, cad, row["text"], f"Не записано в {mode}", "Запись зданий выключена", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                     continue
                 payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]})
@@ -7740,7 +7777,7 @@ class ParserWorker(threading.Thread):
                     pending = True
                     self.excel.append_disputed(search, plot_no, cad, row["text"], "Требуется перепроверка", "Погашенный объект в поиске, карточка API отсутствует", cad)
                     self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
-                    self.log(f"  СНТ API: погашенный КН {cad} без карточки; участок будет перепроверен при продолжении.")
+                    self.log(f"  {mode} API: погашенный КН {cad} без карточки; {'номер гаража' if gsk else 'участок'} будет перепроверен при продолжении.")
                     continue
                 info = quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters, gsk=True) if gsk else quiet_snt_card(payload, row, plot_no, city=city, name=name, quarters=quarters)
                 opened = True
@@ -7749,7 +7786,7 @@ class ParserWorker(threading.Thread):
             if staged or already_saved:
                 break  # same first-successful-variant semantics as the visual mode
         if not self.wait_control():
-            raise StopRequested("Остановка до сохранения участка СНТ")
+            raise StopRequested("Остановка до сохранения объектов ГСК" if gsk else "Остановка до сохранения участка СНТ")
         if staged or already_saved or pending:
             self.excel.remove_snt_not_found_rows(plot_no)
         for info, search, building in staged:
@@ -7764,10 +7801,10 @@ class ParserWorker(threading.Thread):
         if not staged and not already_saved and not pending:
             self.metrics["Не найдено"] = self.metrics.get("Не найдено", 0) + 1
             if self.cfg.get("snt_write_not_found", True):
-                reason = "Найдены объекты, но запись отключена настройками" if filtered or opened else "Не найдено подходящих земельных участков"
+                reason = "Найдены объекты, но запись отключена настройками" if filtered or opened else ("Не найдено подходящих объектов по номеру гаража" if gsk else "Не найдено подходящих земельных участков")
                 self.excel.remove_snt_not_found_rows(plot_no)
                 self.excel.append_snt_not_found(plot_no, variants[0] if variants else plot_no, reason)
-        self.log(f"  СНТ API: участок {plot_no}, записано объектов: {len(staged)}.")
+        self.log(f"  {mode} API: {'номер гаража' if gsk else 'участок'} {plot_no}, записано объектов: {len(staged)}.")
         return not pending
 
     def collect_snt_candidates(self, search_address: str, plot_no: str) -> list[dict[str, Any]]:
