@@ -1461,6 +1461,53 @@ class TestGarageCooperative(unittest.TestCase):
         w.excel.append_snt_not_found.assert_not_called()
         self.assertEqual(w.processed_cadastrals, {C1, C2})
 
+    def test_gsk_diagnostics_use_garage_labels(self):
+        helper = TestQuietSnt()
+        w = helper.make_worker()
+        w.cfg.update(_gsk_mode=True, snt_city=self.CITY, snt_name=self.NAME)
+        w.quiet_request = Mock(return_value=[dict(search_item(C1, self.ADDR.replace("гараж 8", "гараж 81")), type="PARCEL")])
+        self.assertTrue(w.process_quiet_snt_plot("8"))
+        self.assertEqual(w.excel.append_rejected.call_args.args[4], "Отклонён в ГСК")
+        self.assertIn("по номеру гаража", w.excel.append_snt_not_found.call_args.args[2])
+        self.assertTrue(any("ГСК API: номер гаража 8" in c.args[0] for c in w.log.call_args_list))
+        with self.assertRaisesRegex(app.QuietApiError, "API ГСК"):
+            app.quiet_snt_card({}, {}, "8", city=self.CITY, name=self.NAME, quarters=[], gsk=True)
+        with self.assertRaisesRegex(app.QuietApiError, "API СНТ"):
+            app.quiet_snt_card({}, {}, "8", city=self.CITY, name=self.NAME, quarters=[])
+
+    def test_gsk_log_headers_preserve_result_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            x = app.ExcelOutput(root / "absent.xlsx", root / "synthetic_gsk.xlsx", Mock(), export_format="snt")
+            x.ensure_snt_building_sheet()
+            x.use_gsk_log_headers()
+            self.assertEqual(x.search_ws.cell(1, 3).value, "Номер гаража")
+            self.assertEqual(x.wb["Земельные участки"].cell(1, 2).value, "Номер участка")
+            self.assertEqual(x.wb["Здания"].cell(1, 2).value, "Номер участка/дома")
+
+    def test_gsk_summary_labels_and_queue_totals(self):
+        import threading
+        w = TestQuietSnt().make_worker()
+        w.cfg.update(_gsk_mode=True, snt_city=self.CITY, snt_name=self.NAME)
+        w.stop_event = threading.Event()
+        w.run_started_at = "synthetic"
+        w.metrics.update({"Участков в диапазоне": 20, "Обработано участков СНТ за запуск": 9,
+                          "Пропущено как уже обработанные": 0, "Статус очереди API": "Прервана"})
+        w.excel.write_summary = Mock()
+        w.excel.snt_result_totals = Mock(return_value={})
+        w.write_run_summary("Synthetic", 1, 20)
+        result = w.excel.write_summary.call_args.args[0]
+        self.assertEqual(result["Название гаражного кооператива"], self.NAME)
+        self.assertEqual(result["Номеров гаражей в очереди"], 20)
+        self.assertEqual(result["Обработано в текущем запуске"], 9)
+        self.assertEqual(result["Осталось в очереди"], 11)
+        self.assertNotIn("Участков в диапазоне", result)
+        w.cfg["_gsk_mode"] = False
+        w.write_run_summary("Synthetic", 1, 20)
+        result = w.excel.write_summary.call_args.args[0]
+        self.assertEqual(result["Участков в диапазоне"], 20)
+        self.assertEqual(result["Название товарищества"], self.NAME)
+
     def test_workbooks_cannot_be_mixed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
