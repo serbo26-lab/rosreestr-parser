@@ -10086,15 +10086,24 @@ class App(tk.Tk):
         style.configure("Page.TFrame", background=page)
         style.configure("Page.TLabel", background=page, foreground=ink)
         style.configure("PageMuted.TLabel", background=page, foreground=muted)
+        style.configure("Card.TFrame", background=surface, borderwidth=1, relief="solid",
+                        bordercolor=border, lightcolor=border, darkcolor=border)
+        style.configure("CardTitle.TLabel", background=surface, foreground=ink,
+                        font=("Segoe UI", 11, "bold"))
+        style.configure("CardMuted.TLabel", background=surface, foreground="#475569")
         style.configure("TSeparator", background=border)
         style.configure("TLabelframe", background=surface, bordercolor=border,
                         lightcolor=surface, darkcolor=surface, relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background=surface, foreground="#334155",
-                        font=("Segoe UI", 10, "bold"))
+                        font=("Segoe UI", 10, "bold"), padding=(5, 1))
         style.configure("TButton", background=surface, foreground=ink, bordercolor=border,
-                        lightcolor=surface, darkcolor=surface, padding=(8, 3), relief="flat")
+                        lightcolor=border, darkcolor=border, padding=(8, 3), relief="solid", borderwidth=1)
         style.map("TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#DCE7F4"), ("active", "#F3F7FF")],
                   foreground=[("disabled", "#8793A3")], bordercolor=[("focus", accent), ("active", "#B6C9EF")])
+        style.configure("CardAction.TButton", background=soft, foreground="#1746A2",
+                        bordercolor="#C5D7F8", lightcolor="#C5D7F8", darkcolor="#C5D7F8",
+                        font=("Segoe UI", 9, "bold"), padding=(10, 5))
+        style.map("CardAction.TButton", background=[("pressed", "#C6DAFA"), ("active", "#DCE9FF")])
         style.configure("Primary.TButton", background=accent, foreground=surface,
                         bordercolor=accent, lightcolor=accent, darkcolor=accent,
                         font=("Segoe UI", 9, "bold"))
@@ -10128,11 +10137,11 @@ class App(tk.Tk):
         style.configure("Brand.TLabel", background=surface, foreground=ink,
                         font=("Segoe UI", 12, "bold"))
         style.configure("Nav.TButton", background=surface, foreground="#475569", bordercolor=surface,
-                        lightcolor=surface, darkcolor=surface, anchor="w", padding=(10, 7))
+                        lightcolor=surface, darkcolor=surface, anchor="w", padding=(10, 7), relief="flat")
         style.map("Nav.TButton", background=[("active", "#F3F7FF"), ("pressed", soft)])
         style.configure("Selected.Nav.TButton", background=soft, foreground=accent,
                         bordercolor=soft, lightcolor=soft, darkcolor=soft,
-                        font=("Segoe UI", 9, "bold"))
+                        font=("Segoe UI", 9, "bold"), relief="flat")
         style.map("Selected.Nav.TButton", background=[("active", "#CFE1FF"), ("pressed", "#C6DAFA")])
         # Replace clam's dotted focus ring on navigation and section controls
         # with a solid blue focus border; keyboard navigation stays available.
@@ -10447,12 +10456,13 @@ class App(tk.Tk):
         cards.columnconfigure(1, weight=1, uniform="home_card")
 
         def card(row: int, col: int, title_text: str, body_text: str, open_text: str, tab_index: int, wiki_index: int | None = None) -> None:
-            box = ttk.LabelFrame(cards, text=title_text, padding=(12, 10))
-            box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0), pady=(0, 10))
-            ttk.Label(box, text=body_text, wraplength=350, justify="left").pack(anchor="w", pady=(0, 10))
+            box = ttk.Frame(cards, style="Card.TFrame", padding=(16, 13))
+            box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0), pady=(0, 12))
+            ttk.Label(box, text=title_text, style="CardTitle.TLabel", wraplength=350, justify="left").pack(anchor="w", pady=(0, 7))
+            ttk.Label(box, text=body_text, style="CardMuted.TLabel", wraplength=350, justify="left").pack(anchor="w", pady=(0, 13))
             btns = ttk.Frame(box)
-            btns.pack(fill=tk.X)
-            ttk.Button(btns, text=open_text, command=lambda: self._select_tab(tab_index)).pack(side=tk.LEFT, padx=(0, 8))
+            btns.pack(side=tk.BOTTOM, fill=tk.X)
+            ttk.Button(btns, text=open_text, style="CardAction.TButton", command=lambda: self._select_tab(tab_index)).pack(side=tk.LEFT, padx=(0, 8))
             if wiki_index is not None:
                 ttk.Button(btns, text="Открыть WIKI", command=lambda: self._select_tab(wiki_index)).pack(side=tk.LEFT)
 
@@ -10580,24 +10590,27 @@ class App(tk.Tk):
         buttons = {}
         setattr(self, prefix + "_buttons", buttons)
         select = self._select_snt_transport if snt else self._select_oss_transport
-        row = ttk.Frame(parent)
-        row.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(row, text="Способ работы:").pack(side=tk.LEFT, padx=(0, 8))
-        segment = tk.Frame(row, background="#DCE3ED", padx=1, pady=1)
-        segment.pack(side=tk.LEFT)
+        row = ttk.Frame(parent, style="Card.TFrame", padding=(10, 7))
+        row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row, text="Способ работы — выберите один из двух режимов",
+                  style="CardTitle.TLabel").pack(anchor="w", pady=(0, 6))
+        segment = tk.Frame(row, background="#FFFFFF")
+        segment.pack(fill=tk.X)
+        for col in (0, 1):
+            segment.grid_columnconfigure(col, weight=1, uniform="transport_choice")
         for col, quiet in enumerate((True, False)):
             btn = tk.Button(segment, command=lambda q=quiet: select(q),
                             relief="flat", borderwidth=0, highlightthickness=1,
-                            highlightcolor="#1D4ED8", padx=9, pady=3,
-                            font=("Segoe UI", 9), takefocus=True, cursor="hand2")
-            btn.grid(row=0, column=col, padx=(0, 1) if col == 0 else (1, 0))
+                            highlightcolor="#1D4ED8", padx=12, pady=6,
+                            anchor="w", justify="left", font=("Segoe UI", 9), takefocus=True, cursor="hand2")
+            btn.grid(row=0, column=col, sticky="nsew", padx=(0, 4) if col == 0 else (4, 0))
             btn.bind("<Return>", lambda _event, q=quiet: (select(q), "break")[1])
             btn.bind("<Left>", lambda _event: (select(True), buttons[True].focus_set(), "break")[-1])
             btn.bind("<Right>", lambda _event: (select(False), buttons[False].focus_set(), "break")[-1])
             buttons[quiet] = btn
         hint_var = tk.StringVar(value="")
-        hint_label = ttk.Label(row, textvariable=hint_var, foreground="#555555", wraplength=400)
-        hint_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        hint_label = ttk.Label(row, textvariable=hint_var, foreground="#555555", wraplength=680)
+        hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
         # A fixed text wrap avoids circular requested-width changes during resizing.
         setattr(self, prefix + "_hint_var", hint_var)
         setattr(self, prefix + "_hint_label", hint_label)
@@ -10631,12 +10644,13 @@ class App(tk.Tk):
         for quiet, btn in self._transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F4F6FA", "#334155")
-            btn.configure(text=("✓  " if active else "    ") + heading,
+            detail = "Запросы через API в авторизованной сессии" if quiet else "Поиск через видимый браузер"
+            bg, fg = ("#EAF1FF", "#1746A2") if active else ("#FFFFFF", "#334155")
+            btn.configure(text=("✓  " if active else "○  ") + heading + "\n     " + detail,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
-                          activebackground="#1D4ED8" if active else "#E2E8F0",
-                          activeforeground=fg, highlightbackground=bg)
+                          activebackground="#DCE9FF" if active else "#F4F6FA",
+                          activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
         if hasattr(self, "_api_speed_frame"):
             frame = self._api_speed_frame
             if selected and not frame.winfo_manager():
@@ -10694,12 +10708,13 @@ class App(tk.Tk):
         for quiet, btn in self._snt_transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F4F6FA", "#334155")
-            btn.configure(text=("✓  " if active else "    ") + heading,
+            detail = "Запросы через API в авторизованной сессии" if quiet else "Поиск через видимый браузер"
+            bg, fg = ("#EAF1FF", "#1746A2") if active else ("#FFFFFF", "#334155")
+            btn.configure(text=("✓  " if active else "○  ") + heading + "\n     " + detail,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
-                          activebackground="#1D4ED8" if active else "#E2E8F0",
-                          activeforeground=fg, highlightbackground=bg)
+                          activebackground="#DCE9FF" if active else "#F4F6FA",
+                          activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
         if hasattr(self, "_snt_api_speed_frame"):
             frame = self._snt_api_speed_frame
             if selected and not frame.winfo_manager():
