@@ -10697,7 +10697,7 @@ class App(tk.Tk):
                 hint = "Для выбранного формата или задачи тихий режим недоступен. Выберите визуальный режим."
                 color = "#B45309"
             else:
-                hint = (f"Доли из API • интервал: {quiet_api_interval(cfg):g} сек. • "
+                hint = (f"Получение фактических долей в праве собственности • интервал: {quiet_api_interval(cfg):g} сек. • "
                         f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
                         f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
                 color = "#555555"
