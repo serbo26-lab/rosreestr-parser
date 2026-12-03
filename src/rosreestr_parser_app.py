@@ -10688,18 +10688,12 @@ class App(tk.Tk):
                 cfg["oss_export_format"] = OSS_EXPORT_FORMATS.get(self.oss_export_format_var.get(), "burmistr")
             if hasattr(self, "include_unnumbered_var"):
                 cfg["include_unnumbered_house_objects"] = self.include_unnumbered_var.get()
-            if hasattr(self, "pause_preset_var"):
-                cfg["pause_preset"] = self.pause_preset_var.get()
-            for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
-                if key in self.vars:
-                    cfg[key] = self.vars[key].get()
             if not quiet_api_enabled(cfg):
                 hint = "Для выбранного формата или задачи тихий режим недоступен. Выберите визуальный режим."
                 color = "#B45309"
             else:
-                hint = (f"Получение фактических долей в праве собственности • интервал: {quiet_api_interval(cfg):g} сек. • "
-                        f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
-                        f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+                hint = ("Получение фактических долей в праве собственности.\n"
+                        "При ограничении запросов возможны паузы, обычно до 10 минут.")
                 color = "#555555"
         else:
             hint = ""
@@ -10756,15 +10750,7 @@ class App(tk.Tk):
             elif not selected and frame.winfo_manager():
                 frame.pack_forget()
         if selected:
-            cfg = dict(self.cfg, parser_mode="snt", snt_quiet_api_mode=True)
-            if hasattr(self, "snt_pause_preset_var"):
-                cfg["pause_preset"] = self.snt_pause_preset_var.get()
-            for key in ("snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds"):
-                if key in self.snt_vars:
-                    cfg[key] = self.snt_vars[key].get()
-            hint = (f"Интервал API: {quiet_api_interval(cfg):g} сек. • "
-                    f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
-                    f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+            hint = "При ограничении запросов возможны паузы, обычно до 10 минут."
             color = "#555555"
         else:
             hint = ""
