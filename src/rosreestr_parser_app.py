@@ -10096,10 +10096,16 @@ class App(tk.Tk):
                         lightcolor=surface, darkcolor=surface, relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background=surface, foreground="#334155",
                         font=("Segoe UI", 10, "bold"), padding=(5, 1))
-        style.configure("TButton", background=surface, foreground=ink, bordercolor=border,
-                        lightcolor=border, darkcolor=border, padding=(8, 3), relief="solid", borderwidth=1)
+        # Keep secondary buttons distinguishable on both white cards and the page background.
+        button_border = "#A8B6C9"
+        style.configure("TButton", background="#F8FAFC", foreground=ink, bordercolor=button_border,
+                        lightcolor=button_border, darkcolor=button_border,
+                        padding=(8, 3), relief="raised", borderwidth=1)
+        button_edges = [("disabled", "#DCE3ED"), ("focus", accent), ("pressed", "#849BB9"),
+                        ("active", "#91ACD1")]
         style.map("TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#DCE7F4"), ("active", "#F3F7FF")],
-                  foreground=[("disabled", "#8793A3")], bordercolor=[("focus", accent), ("active", "#B6C9EF")])
+                  foreground=[("disabled", "#8793A3")], bordercolor=button_edges,
+                  lightcolor=button_edges, darkcolor=button_edges)
         style.configure("CardAction.TButton", background=soft, foreground="#1746A2",
                         bordercolor="#C5D7F8", lightcolor="#C5D7F8", darkcolor="#C5D7F8",
                         font=("Segoe UI", 9, "bold"), padding=(10, 5))
@@ -10107,9 +10113,11 @@ class App(tk.Tk):
         style.configure("Primary.TButton", background=accent, foreground=surface,
                         bordercolor=accent, lightcolor=accent, darkcolor=accent,
                         font=("Segoe UI", 9, "bold"))
+        primary_edges = [("disabled", border), ("focus", "#173E99"), ("pressed", "#1E40AF"),
+                         ("active", "#1D4ED8"), ("!disabled", accent)]
         style.map("Primary.TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#1E40AF"), ("active", "#1D4ED8")],
                   foreground=[("disabled", "#8491A2"), ("!disabled", surface)],
-                  bordercolor=[("disabled", border), ("focus", "#173E99"), ("!disabled", accent)])
+                  bordercolor=primary_edges, lightcolor=primary_edges, darkcolor=primary_edges)
         style.configure("Section.TButton", anchor="w", padding=(8, 3))
         style.configure("Open.Section.TButton", background="#DCE9FF", foreground="#1746A2",
                         bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
