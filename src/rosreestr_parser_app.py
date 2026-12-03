@@ -6394,6 +6394,8 @@ class ParserWorker(threading.Thread):
         self.pause_event = pause_event
         self.stop_event = stop_event
         self.shutdown_event = threading.Event()
+        self._manual_wait_lock = threading.Lock()
+        self._manual_waiting = threading.Event()
         self._quiet_limit_wait: QuietLimitWait | None = None
         self._quiet_probe_consumed = False
         self._task_stopped = False
@@ -6433,16 +6435,37 @@ class ParserWorker(threading.Thread):
             time.sleep(0.2)
         return not self.stop_event.is_set()
 
+    def manual_continue_available(self) -> bool:
+        return (self._manual_waiting.is_set() and not self.ready_event.is_set()
+                and self.pause_event.is_set() and not self.stop_event.is_set()
+                and not self.shutdown_event.is_set() and not self.idle)
+
+    def request_manual_continue(self) -> bool:
+        with self._manual_wait_lock:
+            if not self.manual_continue_available():
+                return False
+            self.ready_event.set()
+            return True
+
     def wait_manual_continue(self, reason: str) -> bool:
-        self.ready_event.clear()
-        self.log(reason)
-        self.log("Нажмите кнопку «Продолжить после входа/капчи», когда можно идти дальше.")
-        while not self.stop_event.is_set():
-            if self.ready_event.wait(timeout=0.5):
-                if self.stop_event.is_set():
-                    raise StopRequested("Остановка во время ожидания входа/капчи")
-                return True
-        raise StopRequested("Остановка во время ожидания входа/капчи")
+        with self._manual_wait_lock:
+            if self.stop_event.is_set():
+                raise StopRequested("Остановка во время ожидания входа/капчи")
+            self.ready_event.clear()
+            self._manual_waiting.set()
+        try:
+            self.log(reason)
+            self.log("Нажмите кнопку «Продолжить после входа/капчи», когда можно идти дальше.")
+            while not self.stop_event.is_set():
+                if self.ready_event.wait(timeout=0.5):
+                    if not self.wait_control():
+                        raise StopRequested("Остановка во время ожидания входа/капчи")
+                    return True
+            raise StopRequested("Остановка во время ожидания входа/капчи")
+        finally:
+            with self._manual_wait_lock:
+                self._manual_waiting.clear()
+                self.ready_event.clear()
 
     def human_delay(self) -> None:
         lo = float(self.cfg.get("pause_min_seconds", 3) or 0)
@@ -10007,6 +10030,11 @@ class App(tk.Tk):
         style.map("Primary.TButton", background=[("disabled", "#DCE3ED"), ("pressed", "#1E40AF"), ("active", "#2563EB")],
                   foreground=[("disabled", "#8491A2"), ("!disabled", surface)])
         style.configure("Section.TButton", anchor="w", padding=(8, 3))
+        style.configure("Open.Section.TButton", background="#DCE9FF", foreground="#1746A2",
+                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Open.Section.TButton",
+                  background=[("pressed", "#C6DAFA"), ("active", "#CFE1FF")])
         style.configure("Stop.TButton", foreground="#991B1B")
         style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#991B1B")])
         style.configure("TEntry", fieldbackground=surface, bordercolor=border, padding=(5, 2))
@@ -10034,6 +10062,27 @@ class App(tk.Tk):
                         bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
                         font=("Segoe UI", 9, "bold"))
         style.map("Selected.Nav.TButton", background=[("active", "#CFE1FF"), ("pressed", "#C6DAFA")])
+        # Replace clam's dotted focus ring on navigation and section controls
+        # with a solid blue focus border; keyboard navigation stays available.
+        def without_dotted_focus(elements):
+            result = []
+            for name, options in elements:
+                options = dict(options)
+                children = without_dotted_focus(options.get("children", []))
+                if name.endswith(".focus"):
+                    result.extend(children)
+                else:
+                    if "children" in options:
+                        options["children"] = children
+                    result.append((name, options))
+            return result
+
+        for name in ("Section.TButton", "Open.Section.TButton", "Nav.TButton", "Selected.Nav.TButton"):
+            style.layout(name, without_dotted_focus(style.layout(name)))
+            for option in ("bordercolor", "lightcolor", "darkcolor"):
+                style.map(name, **{option: [("focus", "#2563EB")]})
+            style.map(name, relief=[("focus", "solid")])
+
         self.option_add("*Text.background", surface)
         self.option_add("*Text.foreground", ink)
         self.option_add("*Text.selectBackground", "#DCE9FF")
@@ -10173,7 +10222,8 @@ class App(tk.Tk):
         body = ttk.LabelFrame(container, text=title, padding=(8, 6))
 
         def refresh():
-            toggle_btn.configure(text=("▾ " if state["visible"] else "▸ ") + title)
+            toggle_btn.configure(text=("▾ " if state["visible"] else "▸ ") + title,
+                                 style="Open.Section.TButton" if state["visible"] else "Section.TButton")
             if state["visible"]:
                 if not container.winfo_manager():
                     container.pack(fill=tk.X)
@@ -12833,7 +12883,7 @@ class App(tk.Tk):
         bar.pack(fill=tk.X, pady=(0, 4))
         for suffix, title, command, style in (
             ("start_btn", start_title, start_command, "Primary.TButton"),
-            ("continue_btn", "Продолжить после входа/капчи", self.continue_manual, "TButton"),
+            ("continue_btn", "Продолжить после входа/капчи", self.continue_manual, "Primary.TButton"),
             ("pause_btn", "Пауза", self.toggle_pause, "TButton"),
             ("stop_btn", "Стоп", self.stop_worker, "Stop.TButton"),
         ):
@@ -13565,15 +13615,16 @@ class App(tk.Tk):
                 except Exception:
                     pass
 
-        # Кнопка входа/капчи не нужна во время обычной паузы.
-        continue_state = "disabled" if paused else ("normal" if worker_active else "disabled")
-        for name in ("continue_btn", "snt_continue_btn", "gsk_continue_btn"):
+        # Enable only while the current task explicitly awaits confirmation.
+        manual_mode = ""
+        if worker_active and not idle and not paused and self.worker.manual_continue_available():
+            manual_mode = "gsk" if self.worker.cfg.get("_gsk_mode") else ("snt" if self.worker.is_snt_mode() else "oss")
+        for mode, name in (("oss", "continue_btn"), ("snt", "snt_continue_btn"), ("gsk", "gsk_continue_btn")):
             btn = getattr(self, name, None)
             if btn:
-                try:
-                    btn.configure(state=continue_state)
-                except Exception:
-                    pass
+                state = "normal" if mode == manual_mode else "disabled"
+                if str(btn.cget("state")) != state:
+                    btn.configure(state=state)
 
     def start_worker(self) -> None:
         if not self.prepare_start_from_ui():
@@ -13600,8 +13651,10 @@ class App(tk.Tk):
         self.log(f"Старт. Браузер откроется автоматически. Версия: {APP_TITLE}")
 
     def continue_manual(self) -> None:
-        self.ready_event.set()
-        self.log("Продолжение подтверждено пользователем.")
+        worker = self.worker
+        if worker and worker.is_alive() and worker.request_manual_continue():
+            self.log("Продолжение подтверждено пользователем.")
+        self.refresh_action_buttons()
 
     def toggle_pause(self) -> None:
         if self.pause_event.is_set():
