@@ -10609,7 +10609,7 @@ class App(tk.Tk):
         select = self._select_snt_transport if snt else self._select_oss_transport
         row = ttk.Frame(parent, style="Card.TFrame", padding=(10, 7))
         row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(row, text="Способ работы — выберите один из двух режимов",
+        ttk.Label(row, text="Способ работы",
                   style="CardTitle.TLabel").pack(anchor="w", pady=(0, 6))
         segment = tk.Frame(row, background="#FFFFFF")
         segment.pack(fill=tk.X)
@@ -11010,17 +11010,17 @@ class App(tk.Tk):
         self.try_variants_check = ttk.Checkbutton(advanced_grid, text="Пробовать варианты номера (кв / квартира / пом. / помещение / №)", variable=self.try_variants_var)
         self.try_variants_check.grid(row=1, column=0, sticky="w", pady=2)
         self.strict_street_var = tk.BooleanVar(value=bool(self.cfg.get("strict_street_match", False)))
-        ttk.Checkbutton(advanced_grid, text="Строго совпадать улице (не смешивать похожие названия)", variable=self.strict_street_var).grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(advanced_grid, text="Точное совпадение названия улицы", variable=self.strict_street_var).grid(row=2, column=0, sticky="w", pady=2)
         self.strict_house_var = tk.BooleanVar(value=bool(self.cfg.get("strict_house_match", True)))
-        ttk.Checkbutton(advanced_grid, text="Строго совпадать номеру дома", variable=self.strict_house_var).grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(advanced_grid, text="Точное совпадение номера дома", variable=self.strict_house_var).grid(row=3, column=0, sticky="w", pady=2)
         self.include_unnumbered_var = tk.BooleanVar(value=bool(self.cfg.get("include_unnumbered_house_objects", False)))
-        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Искать помещения без номеров (адрес дома после диапазона)", variable=self.include_unnumbered_var)
+        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Искать помещения без номеров", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
         ttk.Checkbutton(advanced_grid, text="Автоимя итогового файла по адресу дома", variable=self.auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
         self.resume_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("resume_enabled", True)))
-        ttk.Checkbutton(advanced_grid, text="Продолжение с места: использовать файл прогресса", variable=self.resume_enabled_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
+        ttk.Checkbutton(advanced_grid, text="Продолжение с места", variable=self.resume_enabled_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
         self.skip_done_units_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_units", True)))
         ttk.Checkbutton(advanced_grid, text="Пропускать уже обработанные номера помещений", variable=self.skip_done_units_var).grid(row=2, column=1, sticky="w", padx=(30, 0), pady=2)
         self.skip_done_cadastrals_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_cadastrals", True)))
@@ -11032,7 +11032,7 @@ class App(tk.Tk):
         service_grid.columnconfigure(1, weight=1)
         self._add_labeled_entry(service_grid, 0, "Шаблон Excel", "template_path", var_map=self.vars, browse="file")
         self._add_labeled_entry(service_grid, 1, "Папка браузерного профиля", "browser_profile_dir", var_map=self.vars, browse="dir")
-        self._add_labeled_entry(service_grid, 2, "Браузер: Chrome / Edge / по умолчанию", "browser_channel", var_map=self.vars, width=20)
+        self._add_labeled_entry(service_grid, 2, "Браузер", "browser_channel", var_map=self.vars, width=20)
         self._add_labeled_entry(service_grid, 3, "Адрес сервиса Росреестра", "service_url", var_map=self.vars)
         ttk.Label(service_grid, text="Служебный файл прогресса").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         self.progress_path_var = tk.StringVar(value="")
@@ -11078,7 +11078,7 @@ class App(tk.Tk):
             entry = ttk.Entry(api_speed, textvariable=var, width=8)
             entry.grid(row=idx, column=1, sticky="w", pady=2)
             self.bind_editable_widget(entry)
-        ttk.Label(api_speed, text="При временном лимите очередь ожидает; число повторов не ограничено. Retry-After учитывается.").grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(api_speed, text="При ограничении запросов парсинг автоматически возобновляется после ожидания.").grid(row=4, column=0, columnspan=2, sticky="w")
         self._bind_speed_controls(self.pause_preset_var, self.vars)
         for var in (self.pause_preset_var, self.oss_export_format_var, self.include_unnumbered_var,
                     self.vars["quiet_api_interval_seconds"], self.vars["quiet_limit_initial_seconds"],
@@ -11240,15 +11240,8 @@ class App(tk.Tk):
         ttk.Button(update_frame, text="Скачать и установить обновление", command=self.download_and_install_update).grid(row=1, column=1, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть репозиторий", command=self.open_repository_url).grid(row=1, column=2, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть страницу релиза", command=self.open_release_url).grid(row=1, column=3, sticky="w", padx=(0, 8), pady=2)
-        ttk.Button(update_frame, text="Открыть config.json", command=self.open_config_file).grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Button(update_frame, text="Открыть файл настроек", command=self.open_config_file).grid(row=2, column=0, sticky="w", pady=2)
 
-        repo_url = str(self.cfg.get("repository_url") or "").strip()
-        manifest_url = str(self.cfg.get("update_manifest_url") or "").strip()
-
-        repo_text = repo_url or "не задано"
-        manifest_text = manifest_url or "не задано"
-        ttk.Label(update_frame, text=f"Репозиторий: {repo_text}", wraplength=760).grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
-        ttk.Label(update_frame, text=f"Manifest обновлений: {manifest_text}", wraplength=760).grid(row=4, column=0, columnspan=5, sticky="ew", pady=2)
         update_frame.columnconfigure(3, weight=1)
 
         self.last_update_info: dict[str, Any] = {}
@@ -11454,7 +11447,7 @@ class App(tk.Tk):
 
             bat_path = self._write_update_apply_bat(update_root, latest_version)
             self.update_status_var.set(
-                f"Обновление скачано и проверено.\nZIP: {zip_path}\nSHA256: {actual_sha}\n\n"
+                "Обновление успешно скачано и проверено.\n\n"
                 "Сейчас программа закроется, применит обновление и запустится снова."
             )
             self.update_idletasks()
@@ -11560,7 +11553,7 @@ class App(tk.Tk):
         manifest_url = str(self.cfg.get("update_manifest_url") or "").strip()
         if not manifest_url:
             self.update_status_var.set(
-                "Manifest обновлений не задан. После создания публичного GitHub-репозитория укажите update_manifest_url в config.json."
+                "Источник обновлений не настроен."
             )
             return
         self.update_status_var.set("Проверяю обновление...")
@@ -11846,7 +11839,7 @@ class App(tk.Tk):
 
         info = ttk.Label(
             frm,
-            text="Земельные участки СНТ/ДНТ/СТ/ДСК; не найденные можно перепроверить.",
+            text="Сбор сведений о земельных участках и зданиях СНТ, ДНТ, СТ и ДСК.",
             wraplength=1040,
             foreground="#555555",
         )
@@ -11904,7 +11897,7 @@ class App(tk.Tk):
         service_grid.columnconfigure(1, weight=1)
         self._add_labeled_entry(service_grid, 0, "Шаблон Excel СНТ", "snt_template_path", var_map=self.snt_vars, browse="file", browse_func=self._browse_snt)
         self._add_labeled_entry(service_grid, 1, "Папка браузерного профиля", "browser_profile_dir", var_map=self.snt_vars, browse="dir", browse_func=self._browse_snt)
-        self._add_labeled_entry(service_grid, 2, "Браузер: Chrome / Edge / по умолчанию", "browser_channel", var_map=self.snt_vars, width=20, browse_func=self._browse_snt)
+        self._add_labeled_entry(service_grid, 2, "Браузер", "browser_channel", var_map=self.snt_vars, width=20, browse_func=self._browse_snt)
         self._add_labeled_entry(service_grid, 3, "Адрес сервиса Росреестра", "service_url", var_map=self.snt_vars, browse_func=self._browse_snt)
         ttk.Label(service_grid, text="Служебный файл прогресса").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         self.snt_progress_path_var = tk.StringVar(value="")
@@ -11971,7 +11964,7 @@ class App(tk.Tk):
 
     def _build_gsk_ui(self, frm: ttk.Frame) -> None:
         ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 18, "bold")).pack(anchor="w", pady=(0, 8))
-        ttk.Label(frm, text="Тихий API (экспериментальный): земельные участки и гаражи, зарегистрированные как здания/ОКС. Помещения пока фиксируются в спорных результатах. Настройки и прогресс независимы от СНТ.",
+        ttk.Label(frm, text="Сбор сведений о земельных участках и гаражах в тихом режиме. Гаражи, зарегистрированные как помещения, включаются в спорные результаты.",
                   wraplength=740, foreground="#555555").pack(anchor="w", pady=(0, 4))
         saved = self.cfg.get("gsk_settings")
         saved = saved if isinstance(saved, dict) else {}
@@ -12368,7 +12361,7 @@ class App(tk.Tk):
 
         info = ttk.Label(
             frm,
-            text="Берёт старый рабочий реестр СНТ и новый result после парсинга. Обновляет поля Росреестра, переносит пользовательские колонки и не удаляет ручные данные.",
+            text="Обновление рабочего реестра СНТ по результатам парсинга с сохранением пользовательских данных.",
             wraplength=760,
         )
         info.pack(anchor="w", pady=(0, 10))
@@ -12389,7 +12382,7 @@ class App(tk.Tk):
 
         grid.columnconfigure(1, weight=1)
         add_row(0, "Старый рабочий реестр СНТ", "snt_update_old_registry_path", browse="file")
-        add_row(1, "Новый result после парсинга СНТ", "snt_update_new_result_path", browse="file")
+        add_row(1, "Новый реестр после парсинга СНТ", "snt_update_new_result_path", browse="file")
         add_row(2, "Итоговый актуализированный файл", "snt_update_output_path", browse="save")
 
         opts_card, opts = self._make_titled_card(frm, "Правила актуализации", padding=(8, 6))
@@ -12562,14 +12555,14 @@ class App(tk.Tk):
         self.match_allow_contracts_var = tk.BooleanVar(value=bool(self.cfg.get("match_allow_contracts_for_empty_right", True)))
         ttk.Checkbutton(
             opts,
-            text="Если номер права '.', сопоставлять договоры приватизации/дарения/мены по номеру помещения",
+            text="При отсутствии номера права сопоставлять договоры приватизации, дарения и мены по номеру помещения",
             variable=self.match_allow_contracts_var,
         ).pack(anchor="w")
 
         self.match_expand_empty_var = tk.BooleanVar(value=bool(self.cfg.get("match_expand_empty_right_rows", True)))
         ttk.Checkbutton(
             opts,
-            text="Разворачивать строку с '.', если в старом реестре несколько договоров/собственников",
+            text="При отсутствии номера права добавлять отдельные строки для нескольких договоров или собственников",
             variable=self.match_expand_empty_var,
         ).pack(anchor="w")
 
@@ -12583,7 +12576,7 @@ class App(tk.Tk):
         self.match_allow_address_surname_var = tk.BooleanVar(value=bool(self.cfg.get("match_allow_address_surname", False)))
         ttk.Checkbutton(
             opts,
-            text="Разрешать слабое сопоставление по адресу/номеру помещения и фамилии",
+            text="Разрешать нестрогое сопоставление по адресу/номеру помещения и фамилии",
             variable=self.match_allow_address_surname_var,
         ).pack(anchor="w")
 
@@ -12607,9 +12600,9 @@ class App(tk.Tk):
         ttk.Button(btns, text="Открыть папку результата", command=self.open_match_output_folder).pack(side=tk.LEFT)
 
         help_text = (
-            "Логика: ФИО переносится по строгому совпадению номера регистрации права. "
-            "Если в новом реестре номер права '.', можно сопоставлять старые договоры по номеру помещения. "
-            "Спорные случаи пишутся в отдельные листы итогового файла."
+            "Сведения о собственниках переносятся при совпадении номера регистрации права. "
+            "При отсутствии номера права возможно сопоставление договоров по номеру помещения. "
+            "Спорные случаи сохраняются на отдельных листах."
         )
         ttk.Label(frm, text=help_text, foreground="#555555", wraplength=760).pack(anchor="w", pady=(8, 10))
 
