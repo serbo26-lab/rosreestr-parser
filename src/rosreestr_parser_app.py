@@ -223,6 +223,8 @@ PARSER_MODES = {
 PARSER_MODE_LABELS = {v: k for k, v in PARSER_MODES.items()}
 PARSER_MODE_LABELS["snt"] = "СНТ / земли"
 
+SNT_DEFAULT_OUTPUT_PATH = "output/snt/result.xlsx"
+
 DEFAULT_CONFIG = {
     "login_url": "https://lk.rosreestr.ru/login",
     "service_url": "https://lk.rosreestr.ru/eservices/real-estate-objects-online",
@@ -275,7 +277,7 @@ DEFAULT_CONFIG = {
     "snt_extra_unit_numbers": "",
     "snt_manual_unit_numbers": "",
     "snt_manual_unit_file_path": "",
-    "snt_output_path": "output/result.xlsx",
+    "snt_output_path": SNT_DEFAULT_OUTPUT_PATH,
     "snt_template_path": "template_snt.xlsx",
     "full_info_template_path": "template_full_info.xlsx",
     "snt_include_actual": True,
@@ -489,6 +491,14 @@ def persist_transport_preferences(config_path: Path, choices: dict[str, bool]) -
             tmp.unlink()
 
 
+def normalize_snt_output_setting(value: Any) -> str:
+    """Migrate only the former shared default; keep explicitly chosen paths."""
+    raw = str(value or "").strip()
+    if not raw or Path(raw.replace("\\", "/")) == Path("output/result.xlsx"):
+        return SNT_DEFAULT_OUTPUT_PATH
+    return raw
+
+
 def sanitize_loaded_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Мягкая миграция старых config.json после разделения ОСС и СНТ.
 
@@ -512,7 +522,8 @@ def sanitize_loaded_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if "snt_manual_unit_file_path" not in cfg:
         cfg["snt_manual_unit_file_path"] = cfg.get("manual_unit_file_path", "")
     if "snt_output_path" not in cfg:
-        cfg["snt_output_path"] = cfg.get("output_path", DEFAULT_CONFIG.get("snt_output_path", "output/result.xlsx"))
+        cfg["snt_output_path"] = cfg.get("output_path", SNT_DEFAULT_OUTPUT_PATH)
+    cfg["snt_output_path"] = normalize_snt_output_setting(cfg["snt_output_path"])
     if "snt_template_path" not in cfg:
         cfg["snt_template_path"] = "template_snt.xlsx"
     if "full_info_template_path" not in cfg:
@@ -3138,9 +3149,13 @@ def quiet_snt_extension_candidates(base: Path, cfg: dict[str, Any], start: int, 
     if target.exists():
         return []
     address = f"{cfg.get('snt_city') or ''} {cfg.get('snt_name') or ''}".strip()
-    output = Path(cfg.get("output_path") or "output/result.xlsx")
+    output = Path(cfg.get("output_path") or SNT_DEFAULT_OUTPUT_PATH)
     if not output.is_absolute():
         output = base / output
+    allowed_parents = {output.parent.resolve()}
+    # Existing checkpoints in the former default folder remain eligible.
+    if output.resolve() == (base / SNT_DEFAULT_OUTPUT_PATH).resolve():
+        allowed_parents.add((base / "output").resolve())
     candidates = {}
     for path in target.parent.glob("progress_snt_quiet_*.json"):
         try:
@@ -3153,7 +3168,7 @@ def quiet_snt_extension_candidates(base: Path, cfg: dict[str, Any], start: int, 
                     or not isinstance(state.get("done_units"), list)):
                 continue
             previous = Path(state["output_path"])
-            if (not previous.is_absolute() or previous.parent.resolve() != output.parent.resolve()
+            if (not previous.is_absolute() or previous.parent.resolve() not in allowed_parents
                     or not previous.is_file() or not snt_workbook_matches_transport(previous, True)):
                 continue
             key = previous.resolve()
@@ -6700,7 +6715,9 @@ class ParserWorker(threading.Thread):
             p1 = base / template_path
             p2 = resource_path(str(template_path))
             template_path = p1 if p1.exists() else p2
-        output_path = Path(self.cfg.get("output_path") or "output/result.xlsx")
+        default_output = ("output/gsk/result.xlsx" if self.cfg.get("_gsk_mode") else
+                          SNT_DEFAULT_OUTPUT_PATH if self.is_snt_mode() else "output/result.xlsx")
+        output_path = Path(self.cfg.get("output_path") or default_output)
         if not output_path.is_absolute():
             output_path = base / output_path
 
@@ -12061,7 +12078,8 @@ class App(tk.Tk):
         cfg["extra_unit_numbers"] = str(cfg.get("snt_extra_unit_numbers") or "")
         cfg["manual_unit_numbers"] = str(cfg.get("snt_manual_unit_numbers") or "")
         cfg["manual_unit_file_path"] = str(cfg.get("snt_manual_unit_file_path") or "")
-        cfg["output_path"] = str(cfg.get("snt_output_path") or "output/result.xlsx")
+        cfg["snt_output_path"] = normalize_snt_output_setting(cfg.get("snt_output_path"))
+        cfg["output_path"] = cfg["snt_output_path"]
         cfg["template_path"] = str(cfg.get("snt_template_path") or "template_snt.xlsx")
 
         cfg["search_numbered_units"] = bool(getattr(self, "snt_search_numbered_var", tk.BooleanVar(value=True)).get())
@@ -13034,8 +13052,9 @@ class App(tk.Tk):
             return
         key = "output" if mode == "gsk" else "snt_output_path" if mode == "snt" else "output_path"
         variables = self.gsk_vars if mode == "gsk" else self.snt_vars if mode == "snt" else self.vars
-        value = variables[key].get() if key in variables else self.cfg.get(key, "output/result.xlsx")
-        output = Path(str(value or "output/result.xlsx"))
+        default_output = {"gsk": "output/gsk/result.xlsx", "snt": SNT_DEFAULT_OUTPUT_PATH}.get(mode, "output/result.xlsx")
+        value = variables[key].get() if key in variables else self.cfg.get(key, default_output)
+        output = Path(normalize_snt_output_setting(value) if mode == "snt" else str(value or default_output))
         if not output.is_absolute():
             output = self.base_dir / output
         initial_dir = output.parent if output.parent.is_dir() else self.base_dir
@@ -13183,6 +13202,7 @@ class App(tk.Tk):
                 choices["snt_quiet_api_mode"] = cfg["snt_quiet_api_mode"] is True
             persist_transport_preferences(self.config_path, choices)
             self.cfg = dict(self.cfg, **migrate_legacy_address_variants(cfg))
+            self.cfg["snt_output_path"] = normalize_snt_output_setting(self.cfg.get("snt_output_path"))
             for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
                 self.cfg[key] = cfg.get(key, DEFAULT_CONFIG[key])
             for key, var in self.vars.items():
@@ -13756,7 +13776,7 @@ class App(tk.Tk):
 
     def open_snt_output_folder(self) -> None:
         cfg = self.collect_snt_cfg()
-        out = Path(str(cfg.get("output_path") or cfg.get("snt_output_path") or "output/result.xlsx"))
+        out = Path(str(cfg.get("output_path") or cfg.get("snt_output_path") or SNT_DEFAULT_OUTPUT_PATH))
         if not out.is_absolute():
             out = self.base_dir / out
         folder = out.parent
