@@ -12804,7 +12804,8 @@ class App(tk.Tk):
         widget._expand_button = expand_button
         menu = tk.Menu(widget, tearoff=0)
         for label, command in actions:
-            ttk.Button(toolbar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 4))
+            if label != "Выделить весь лог":
+                ttk.Button(toolbar, text=label, command=command).pack(side=tk.LEFT, padx=(0, 4))
             menu.add_command(label=label, command=command)
 
         def select_all(_event):
