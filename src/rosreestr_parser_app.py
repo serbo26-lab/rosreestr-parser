@@ -6759,6 +6759,7 @@ class ParserWorker(threading.Thread):
             "Пропущено как уже обработанные": 0,
             "Найдено помещений/квартир": 0,
             "Не найдено": 0,
+            "Номеров пропущено (только погашенные объекты)": 0,
             "Ошибок": 0,
             "Погашенных": 0,
             "Лимитов Росреестра": 0,
@@ -7083,6 +7084,7 @@ class ParserWorker(threading.Thread):
                 "API: интервал после ответа (текущая настройка), сек": quiet_api_interval(self.cfg),
                 "API: первое ожидание лимита, сек": quiet_limit_delay(self.cfg, 1, None),
                 "API: последующие ожидания лимита, сек": quiet_limit_delay(self.cfg, 2, None),
+                "API: область отсчёта повторов лимита": "Для каждого отдельного запроса; Retry-After учитывается",
             })
             if self.is_snt_mode():
                 summary["Участков с неполными карточками"] = self.metrics.get("Участков с неполными карточками", 0)
@@ -7269,7 +7271,9 @@ class ParserWorker(threading.Thread):
             address = row["text"].removesuffix(" " + cad)
             checked_address = full_normalize_unit_address(address) if full else address
             if not quiet_unnumbered_address_matches(house, checked_address, strict_street=strict_street, strict_house=strict_house, land=row["api_type"] == "PARCEL"):
-                self.excel.append_search_result(house, ".", cad, row["text"], "Отклонён", "Не объект этого дома без номера")
+                reason = "Не объект этого дома без номера"
+                self.excel.append_search_result(house, ".", cad, row["text"], "Отклонён", reason)
+                self.excel.append_rejected(house, ".", cad, row["text"], "Отклонён в выдаче", reason)
                 self.metrics["Отклонённых строк поиска"] = self.metrics.get("Отклонённых строк поиска", 0) + 1
                 continue
             if cad in seen:
@@ -7284,6 +7288,7 @@ class ParserWorker(threading.Thread):
                 continue
             if not full and row["api_type"] not in {"PARCEL", "OKS", "FLAT"}:
                 self.excel.append_disputed(house, ".", cad, row["text"], "Требуется ручная проверка", "Неизвестный тип объекта без номера", cad)
+                self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                 raise QuietApiError("API без номера: неизвестный тип объекта в поиске.")
             self.excel.append_search_result(house, ".", cad, row["text"], "Принят к открытию", "Дом совпал, номера помещения нет")
             payload = self.quiet_request(QUIET_CARD_PATH, {"filterType": "cadastral", "cadNumbers": [cad]})
@@ -8953,17 +8958,22 @@ class ParserWorker(threading.Thread):
 
                 if got_redeemed and not got_actual:
                     self.excel.append_error(flat_no, primary_address, "Пропущено", "Найден только погашенный объект")
+                    key = "Номеров пропущено (только погашенные объекты)"
+                    self.metrics[key] = self.metrics.get(key, 0) + 1
                     return
 
                 if got_any_exact_candidate:
                     if got_aux_object:
                         self.excel.append_error(flat_no, primary_address, "Не найдено", "В выдаче были только здание/земельный участок или неподходящие объекты; подходящее помещение не найдено")
+                        self.metrics["Не найдено"] = self.metrics.get("Не найдено", 0) + 1
                     else:
                         self.excel.append_error(flat_no, primary_address, "Ошибка", "Не удалось открыть подходящую актуальную карточку")
+                        self.metrics["Ошибок"] = self.metrics.get("Ошибок", 0) + 1
                     return
 
                 self.log("  Нет точного совпадения адреса по всем вариантам.")
                 self.excel.append_error(flat_no, primary_address, "Не найдено", "Нет точного совпадения адреса по всем вариантам")
+                self.metrics["Не найдено"] = self.metrics.get("Не найдено", 0) + 1
                 return
 
             except QuietApiError:
@@ -9482,12 +9492,14 @@ class ParserWorker(threading.Thread):
                         "Общая долевая собственность, но в Росреестре только один номер права; добавлена строка под старый договор/незарегистрированную долю",
                         info.cadastral_number or "",
                     )
+                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
                 except Exception:
                     pass
 
         api_warning = quiet_share_warning(rows) if info.from_quiet_api else ""
         if api_warning:
             self.excel.append_disputed("", info.flat_no, info.cadastral_number, info.address, "Требуется ручная проверка", api_warning, info.cadastral_number)
+            self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
         for right in rows:
             if right.api_share is not None:
                 joint, share = share_for_right(right, rows)
