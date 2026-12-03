@@ -685,7 +685,7 @@ class TestOssTransportSelector(unittest.TestCase):
         app.App._refresh_oss_transport_ui(ui)
         self.assertTrue(ui._transport_buttons[True].configure.call_args.kwargs["text"].startswith("✓"))
         self.assertFalse(ui._transport_buttons[False].configure.call_args.kwargs["text"].startswith("✓"))
-        self.assertIn("3 сек.", ui._transport_hint_var.set.call_args.args[0])
+        self.assertIn("При ограничении запросов возможны паузы", ui._transport_hint_var.set.call_args.args[0])
         ui._api_speed_frame.pack.assert_called_once()
         ui.quiet_api_var.get.return_value = False
         ui._api_speed_frame.winfo_manager.return_value = "pack"
