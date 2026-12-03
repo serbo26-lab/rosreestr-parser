@@ -10652,13 +10652,15 @@ class App(tk.Tk):
         profile_row.pack(fill=tk.X)
         self.profile_var = tk.StringVar(value="")
         self.profile_combo = ttk.Combobox(profile_row, textvariable=self.profile_var, width=22, state="readonly")
-        self.profile_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self.profile_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        profile_actions = ttk.Frame(profile_row)
+        profile_actions.pack(side=tk.RIGHT)
         for caption, command in (
             ("Загрузить", self.load_profile), ("Сохранить как…", self.save_profile),
             ("Обновить", self.refresh_profiles), ("Удалить", self.delete_profile),
             ("Папка профилей", self.open_profiles_folder), ("Папка прогресса", self.open_state_folder),
         ):
-            ttk.Button(profile_row, text=caption, command=command).pack(side=tk.LEFT, padx=(0, 4))
+            ttk.Button(profile_actions, text=caption, command=command).pack(side=tk.LEFT, padx=(4, 0))
         self.refresh_profiles()
 
         main_box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
