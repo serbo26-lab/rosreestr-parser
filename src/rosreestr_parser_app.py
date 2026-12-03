@@ -10850,12 +10850,12 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             var_map[key] = var
         entry = ttk.Entry(parent, textvariable=var, width=width, state="readonly" if readonly else "normal")
-        entry.grid(row=row, column=1, sticky="ew", pady=2)
+        entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=2)
         self.bind_editable_widget(entry)
         if browse:
             func = browse_func or self._browse
             btn = ttk.Button(parent, text="Выбрать…", command=lambda: func(key, browse))
-            btn.grid(row=row, column=2, sticky="w", padx=6)
+            btn.grid(row=row, column=2, sticky="nsw", padx=6, pady=2)
             if not hasattr(self, "_browse_buttons"):
                 self._browse_buttons = {}
             self._browse_buttons[key] = btn
@@ -10911,15 +10911,15 @@ class App(tk.Tk):
         profile_row.pack(fill=tk.X)
         self.profile_var = tk.StringVar(value="")
         self.profile_combo = ttk.Combobox(profile_row, textvariable=self.profile_var, width=22, state="readonly")
-        self.profile_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.profile_combo.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
         profile_actions = ttk.Frame(profile_row)
-        profile_actions.pack(side=tk.RIGHT)
+        profile_actions.pack(side=tk.RIGHT, fill=tk.Y)
         for caption, command in (
             ("Загрузить", self.load_profile), ("Сохранить как…", self.save_profile),
             ("Обновить", self.refresh_profiles), ("Удалить", self.delete_profile),
             ("Папка профилей", self.open_profiles_folder), ("Папка прогресса", self.open_state_folder),
         ):
-            ttk.Button(profile_actions, text=caption, command=command).pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Button(profile_actions, text=caption, command=command).pack(side=tk.LEFT, fill=tk.Y, padx=(4, 0))
         self.refresh_profiles()
 
         main_box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
@@ -10983,9 +10983,9 @@ class App(tk.Tk):
             cad_queue_var = tk.StringVar(value=str(self.cfg.get("cadastral_queue_file_path", "")))
             self.vars["cadastral_queue_file_path"] = cad_queue_var
         self.cadastral_queue_file_entry = ttk.Entry(cad_queue_grid, textvariable=cad_queue_var, width=56)
-        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="nsew", pady=4)
         self.bind_editable_widget(self.cadastral_queue_file_entry)
-        ttk.Button(cad_queue_grid, text="Выбрать…", command=lambda: self._browse("cadastral_queue_file_path", "file")).grid(row=0, column=2, sticky="w", padx=(6, 6), pady=4)
+        ttk.Button(cad_queue_grid, text="Выбрать…", command=lambda: self._browse("cadastral_queue_file_path", "file")).grid(row=0, column=2, sticky="nsw", padx=(6, 6), pady=4)
         cad_queue_actions = ttk.Frame(cad_queue_grid)
         cad_queue_actions.grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 3))
         ttk.Button(cad_queue_actions, text="Проверить файл списка КН", command=self.preview_cadastral_queue_file).pack(side=tk.LEFT, padx=(0, 6))
@@ -11748,18 +11748,18 @@ class App(tk.Tk):
         setattr(self, f"{prefix}_section_var", section_var)
         section_combo = ttk.Combobox(nav, textvariable=section_var, state="readonly", width=58)
         setattr(self, f"{prefix}_section_combo", section_combo)
-        section_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=3)
+        section_combo.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=3)
         section_combo.bind("<<ComboboxSelected>>", lambda _e, p=prefix: self.goto_wiki_section(p))
-        ttk.Button(nav, text="Перейти", command=lambda p=prefix: self.goto_wiki_section(p)).grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Button(nav, text="Перейти", command=lambda p=prefix: self.goto_wiki_section(p)).grid(row=0, column=2, sticky="nsw", pady=3)
 
         ttk.Label(nav, text="Поиск").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
         search_var = tk.StringVar(value="")
         setattr(self, f"{prefix}_search_var", search_var)
         search_entry = ttk.Entry(nav, textvariable=search_var)
-        search_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=3)
+        search_entry.grid(row=1, column=1, sticky="nsew", padx=(0, 8), pady=3)
         search_entry.bind("<Return>", lambda _e, p=prefix: (self.search_wiki_text(p), "break"))
-        ttk.Button(nav, text="Найти", command=lambda p=prefix: self.search_wiki_text(p)).grid(row=1, column=2, sticky="w", pady=3)
-        ttk.Button(nav, text="Сбросить поиск", command=lambda p=prefix: self.clear_wiki_search(p)).grid(row=1, column=3, sticky="w", padx=(8, 0), pady=3)
+        ttk.Button(nav, text="Найти", command=lambda p=prefix: self.search_wiki_text(p)).grid(row=1, column=2, sticky="nsw", pady=3)
+        ttk.Button(nav, text="Сбросить поиск", command=lambda p=prefix: self.clear_wiki_search(p)).grid(row=1, column=3, sticky="nsw", padx=(8, 0), pady=3)
         nav.columnconfigure(1, weight=1)
 
         wiki_frame = ttk.Frame(frm)
@@ -11998,8 +11998,10 @@ class App(tk.Tk):
         for idx, (key, label, default) in enumerate(fields):
             row = idx if idx < 3 else idx + 1
             self.gsk_vars[key] = tk.StringVar(value=str(saved.get(key, default)))
-            self._add_labeled_entry(box, row, label, key, var_map=self.gsk_vars)
-        ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=6, column=2, padx=6)
+            entry = self._add_labeled_entry(box, row, label, key, var_map=self.gsk_vars)
+            if key == "output":
+                entry.grid_configure(sticky="nsew")
+        ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=6, column=2, sticky="nsw", padx=6, pady=2)
         opts = ttk.LabelFrame(frm, text="Настройки поиска", padding=(6, 4))
         opts.pack(fill=tk.X, pady=(0, 6))
         self.gsk_checks = {}
@@ -12385,10 +12387,10 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.snt_update_vars[key] = var
             entry = ttk.Entry(grid, textvariable=var, width=32)
-            entry.grid(row=row, column=1, sticky="ew", pady=5)
+            entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
-                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_snt_update(key, browse)).grid(row=row, column=2, sticky="w", padx=6)
+                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_snt_update(key, browse)).grid(row=row, column=2, sticky="nsw", padx=6, pady=5)
 
         grid.columnconfigure(1, weight=1)
         add_row(0, "Старый рабочий реестр СНТ", "snt_update_old_registry_path", browse="file")
@@ -12542,10 +12544,10 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.match_vars[key] = var
             entry = ttk.Entry(grid, textvariable=var, width=32)
-            entry.grid(row=row, column=1, sticky="ew", pady=5)
+            entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
-                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_match(key, browse)).grid(row=row, column=2, padx=6, sticky="w")
+                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_match(key, browse)).grid(row=row, column=2, padx=6, sticky="nsw", pady=5)
 
         grid.columnconfigure(1, weight=1)
         add_match_row(0, "Новый реестр после парсинга", "match_new_registry_path", browse="file")
