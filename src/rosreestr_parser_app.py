@@ -10077,32 +10077,38 @@ class App(tk.Tk):
         """Local light theme, without additional dependencies."""
         style = ttk.Style(self)
         style.theme_use("clam")
-        surface, ink, border = "#FFFFFF", "#1E293B", "#D7DEE8"
-        self.configure(background="#F1F5F9")
+        surface, ink, border = "#FFFFFF", "#1E293B", "#DCE3ED"
+        page, muted, accent, soft = "#F4F6FA", "#64748B", "#2563EB", "#EAF1FF"
+        self.configure(background=page)
         style.configure(".", font=("Segoe UI", 9), foreground=ink)
         style.configure("TFrame", background=surface)
         style.configure("TLabel", background=surface, foreground=ink)
+        style.configure("Page.TFrame", background=page)
+        style.configure("Page.TLabel", background=page, foreground=ink)
+        style.configure("PageMuted.TLabel", background=page, foreground=muted)
+        style.configure("TSeparator", background=border)
         style.configure("TLabelframe", background=surface, bordercolor=border,
                         lightcolor=surface, darkcolor=surface, relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background=surface, foreground="#334155",
                         font=("Segoe UI", 10, "bold"))
-        style.configure("TButton", background="#F8FAFC", foreground=ink, bordercolor=border,
-                        lightcolor="#F8FAFC", darkcolor="#F8FAFC", padding=(8, 3), relief="flat")
-        style.map("TButton", background=[("disabled", "#F1F5F9"), ("pressed", "#DCE7F4"), ("active", "#E8EFF8")],
-                  foreground=[("disabled", "#8793A3")], bordercolor=[("focus", "#2563EB")])
-        style.configure("Primary.TButton", background="#1D4ED8", foreground=surface,
-                        bordercolor="#1D4ED8", lightcolor="#1D4ED8", darkcolor="#1D4ED8",
+        style.configure("TButton", background=surface, foreground=ink, bordercolor=border,
+                        lightcolor=surface, darkcolor=surface, padding=(8, 3), relief="flat")
+        style.map("TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#DCE7F4"), ("active", "#F3F7FF")],
+                  foreground=[("disabled", "#8793A3")], bordercolor=[("focus", accent), ("active", "#B6C9EF")])
+        style.configure("Primary.TButton", background=accent, foreground=surface,
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent,
                         font=("Segoe UI", 9, "bold"))
-        style.map("Primary.TButton", background=[("disabled", "#DCE3ED"), ("pressed", "#1E40AF"), ("active", "#2563EB")],
-                  foreground=[("disabled", "#8491A2"), ("!disabled", surface)])
+        style.map("Primary.TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#1E40AF"), ("active", "#1D4ED8")],
+                  foreground=[("disabled", "#8491A2"), ("!disabled", surface)],
+                  bordercolor=[("disabled", border), ("focus", "#173E99"), ("!disabled", accent)])
         style.configure("Section.TButton", anchor="w", padding=(8, 3))
-        style.configure("Open.Section.TButton", background="#DCE9FF", foreground="#1746A2",
-                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
+        style.configure("Open.Section.TButton", background=soft, foreground="#1746A2",
+                        bordercolor=border, lightcolor=soft, darkcolor=soft,
                         font=("Segoe UI", 9, "bold"))
         style.map("Open.Section.TButton",
                   background=[("pressed", "#C6DAFA"), ("active", "#CFE1FF")])
-        style.configure("Stop.TButton", foreground="#991B1B")
-        style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#991B1B")])
+        style.configure("Stop.TButton", foreground="#B93845")
+        style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#B93845")])
         style.configure("TEntry", fieldbackground=surface, bordercolor=border, padding=(5, 2))
         style.configure("TCombobox", fieldbackground=surface, background="#F8FAFC",
                         bordercolor=border, padding=(5, 2), arrowsize=13)
@@ -10116,16 +10122,16 @@ class App(tk.Tk):
         for orientation in ("Vertical", "Horizontal"):
             style.configure(f"{orientation}.TScrollbar", background="#D0DAE6",
                             troughcolor="#F1F5F9", bordercolor="#F1F5F9", arrowsize=12)
-        style.configure("Sidebar.TFrame", background="#F1F5F9")
-        style.configure("Sidebar.TLabel", background="#F1F5F9", foreground="#64748B",
+        style.configure("Sidebar.TFrame", background=surface)
+        style.configure("Sidebar.TLabel", background=surface, foreground=muted,
                         font=("Segoe UI", 9, "bold"))
-        style.configure("Brand.TLabel", background="#F1F5F9", foreground="#1E293B",
+        style.configure("Brand.TLabel", background=surface, foreground=ink,
                         font=("Segoe UI", 12, "bold"))
-        style.configure("Nav.TButton", background="#F1F5F9", bordercolor="#F1F5F9",
-                        lightcolor="#F1F5F9", darkcolor="#F1F5F9", anchor="w", padding=(10, 7))
-        style.map("Nav.TButton", background=[("active", "#E2E8F0"), ("pressed", "#DCE7F4")])
-        style.configure("Selected.Nav.TButton", background="#DCE9FF", foreground="#1746A2",
-                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
+        style.configure("Nav.TButton", background=surface, foreground="#475569", bordercolor=surface,
+                        lightcolor=surface, darkcolor=surface, anchor="w", padding=(10, 7))
+        style.map("Nav.TButton", background=[("active", "#F3F7FF"), ("pressed", soft)])
+        style.configure("Selected.Nav.TButton", background=soft, foreground=accent,
+                        bordercolor=soft, lightcolor=soft, darkcolor=soft,
                         font=("Segoe UI", 9, "bold"))
         style.map("Selected.Nav.TButton", background=[("active", "#CFE1FF"), ("pressed", "#C6DAFA")])
         # Replace clam's dotted focus ring on navigation and section controls
@@ -10151,7 +10157,7 @@ class App(tk.Tk):
 
         self.option_add("*Text.background", surface)
         self.option_add("*Text.foreground", ink)
-        self.option_add("*Text.selectBackground", "#DCE9FF")
+        self.option_add("*Text.selectBackground", soft)
         self.option_add("*Text.selectForeground", ink)
         self.option_add("*Text.highlightBackground", border)
         self.option_add("*Text.highlightColor", "#2563EB")
@@ -10172,8 +10178,30 @@ class App(tk.Tk):
         self._parser_logs = {}
         self._limit_rows = {}
 
+        # Native Tk icons keep the sidebar compact without adding a GUI dependency.
+        icon_patterns = {
+            0: (".....##.....", "....#..#....", "...#....#...", "..#......#..", ".#........#.", "##........##", "..#......#..", "..#..##..#..", "..#..##..#..", "..#..##..#..", "..########..", "............"),
+            1: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+            2: ("............", "..#######...", ".......#....", "......#.....", ".....#......", "............", "......#.....", ".....#......", "....#.......", "...#######..", "............", "............"),
+            3: ("............", ".#####.####.", ".#...#.#..#.", ".#...###..#.", ".#...#.#..#.", ".#...#.#..#.", ".#...#.#..#.", ".#####.####.", "............", "............", "............", "............"),
+            4: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+            5: ("....####....", "...#....#...", "..#......#..", ".........#..", ".......###..", "............", "..###.......", "..#.........", "..#......#..", "...#....#...", "....####....", "............"),
+            6: ("............", ".#####.####.", ".#...#.#..#.", ".#...###..#.", ".#...#.#..#.", ".#...#.#..#.", ".#...#.#..#.", ".#####.####.", "............", "............", "............", "............"),
+            7: ("....####....", "..##....##..", ".#........#.", ".#...##...#.", ".#........#.", ".#...##...#.", ".#....#...#.", ".#...##...#.", "..##....##..", "....####....", "............", "............"),
+            8: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+        }
+        self._nav_icons = {}
+        for index, pattern in icon_patterns.items():
+            image = tk.PhotoImage(master=self, width=16, height=12)
+            for y, line in enumerate(pattern):
+                for x, pixel in enumerate(line):
+                    if pixel == "#":
+                        image.put("#64748B", (x, y))
+            self._nav_icons[index] = image
+
         def nav(index: int, title: str, *, inset: bool = False) -> None:
             button = ttk.Button(sidebar, text=title, style="Nav.TButton",
+                                image=self._nav_icons[index], compound=tk.LEFT,
                                 command=lambda: self._select_tab(index))
             button.pack(fill=tk.X, padx=(10 if inset else 0, 0), pady=1)
             self._nav_buttons[index] = button
@@ -10195,7 +10223,7 @@ class App(tk.Tk):
         ttk.Separator(sidebar).pack(fill=tk.X, pady=(10, 6))
         nav(7, "О программе")
         ttk.Separator(shell, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y)
-        workspace = ttk.Frame(shell)
+        workspace = ttk.Frame(shell, style="Page.TFrame")
         workspace.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         workspace.rowconfigure(0, weight=1)
         workspace.columnconfigure(0, weight=1)
@@ -10203,14 +10231,14 @@ class App(tk.Tk):
 
     def _make_scrollable_tab(self, workspace: ttk.Frame, title: str, *, pinned: bool = False) -> ttk.Frame:
         """Independent scroll state per page, with optional fixed parser footer."""
-        outer = ttk.Frame(workspace)
+        outer = ttk.Frame(workspace, style="Page.TFrame")
         self._pages.append(outer)
         if pinned:
-            footer = ttk.Frame(outer, padding=(12, 3, 12, 5))
+            footer = ttk.Frame(outer, style="Page.TFrame", padding=(12, 3, 12, 5))
             footer.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=True)
             ttk.Separator(outer).pack(side=tk.BOTTOM, fill=tk.X)
 
-        viewport = ttk.Frame(outer)
+        viewport = ttk.Frame(outer, style="Page.TFrame")
         if pinned:
             viewport.configure(height=300)
             viewport.grid_propagate(False)
@@ -10219,13 +10247,13 @@ class App(tk.Tk):
             viewport.pack(fill=tk.BOTH, expand=True)
         viewport.rowconfigure(0, weight=1)
         viewport.columnconfigure(0, weight=1)
-        canvas = tk.Canvas(viewport, highlightthickness=0, background="#FFFFFF")
+        canvas = tk.Canvas(viewport, highlightthickness=0, background="#F4F6FA")
         scrollbar = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=canvas.yview)
         horizontal = ttk.Scrollbar(viewport, orient=tk.HORIZONTAL, command=canvas.xview)
         canvas.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
         canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
-        content = ttk.Frame(canvas, padding=(14, 8, 14, 8))
+        content = ttk.Frame(canvas, style="Page.TFrame", padding=(14, 8, 14, 8))
         if pinned:
             self._page_footers[content] = footer
             self._parser_layouts[content] = (outer, canvas, footer, horizontal)
@@ -10413,7 +10441,7 @@ class App(tk.Tk):
         )
         subtitle.pack(anchor="w", pady=(0, 14))
 
-        cards = ttk.Frame(frm)
+        cards = ttk.Frame(frm, style="Page.TFrame")
         cards.pack(fill=tk.X)
         cards.columnconfigure(0, weight=1, uniform="home_card")
         cards.columnconfigure(1, weight=1, uniform="home_card")
@@ -10555,7 +10583,7 @@ class App(tk.Tk):
         row = ttk.Frame(parent)
         row.pack(fill=tk.X, pady=(0, 3))
         ttk.Label(row, text="Способ работы:").pack(side=tk.LEFT, padx=(0, 8))
-        segment = tk.Frame(row, background="#D7DEE8", padx=1, pady=1)
+        segment = tk.Frame(row, background="#DCE3ED", padx=1, pady=1)
         segment.pack(side=tk.LEFT)
         for col, quiet in enumerate((True, False)):
             btn = tk.Button(segment, command=lambda q=quiet: select(q),
@@ -10603,7 +10631,7 @@ class App(tk.Tk):
         for quiet, btn in self._transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
+            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F4F6FA", "#334155")
             btn.configure(text=("✓  " if active else "    ") + heading,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
@@ -10666,7 +10694,7 @@ class App(tk.Tk):
         for quiet, btn in self._snt_transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
+            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F4F6FA", "#334155")
             btn.configure(text=("✓  " if active else "    ") + heading,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
@@ -11051,6 +11079,12 @@ class App(tk.Tk):
         self._build_about_ui(about_tab)
         self._build_wiki_ui(wiki_oss_tab, title_text="WIKI ОСС / МКД", wiki_filename="wiki_oss.md", prefix="wiki_oss")
         self._build_wiki_ui(wiki_snt_tab, title_text="WIKI СНТ / земли", wiki_filename="wiki_snt.md", prefix="wiki_snt")
+        # Only direct page labels use the workspace background; form labels stay on white cards.
+        for page_content in (home_tab, parser_tab, match_tab, wiki_oss_tab, snt_tab,
+                             snt_update_tab, wiki_snt_tab, about_tab, gsk_tab):
+            for child in page_content.winfo_children():
+                if isinstance(child, ttk.Label):
+                    child.configure(style="Page.TLabel")
         self.update_progress_label()
         self.update_snt_progress_label()
 
@@ -12946,7 +12980,7 @@ class App(tk.Tk):
 
     def _build_parser_action_bar(self, parent, prefix: str, start_title: str, start_command) -> None:
         """Same fixed controls and original callbacks in ОСС, СНТ and ГСК."""
-        bar = ttk.Frame(parent)
+        bar = ttk.Frame(parent, style="Page.TFrame")
         bar.pack(fill=tk.X, pady=(0, 4))
         for suffix, title, command, style in (
             ("start_btn", start_title, start_command, "Primary.TButton"),
@@ -12965,7 +12999,8 @@ class App(tk.Tk):
         toolbar.pack(fill=tk.X, pady=(0, 4))
         body = ttk.Frame(panel)
         body.pack(fill=tk.BOTH, expand=True)
-        widget = tk.Text(body, height=4, wrap="word", font=("Consolas", 10), undo=False, padx=8, pady=3)
+        widget = tk.Text(body, height=4, wrap="word", font=("Consolas", 10), undo=False,
+                         background="#F8FAFC", foreground="#334155", padx=8, pady=3)
         scroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=widget.yview)
         widget.configure(yscrollcommand=scroll.set)
         widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -12981,9 +13016,9 @@ class App(tk.Tk):
         widget._expanded_log = False
         self._parser_logs[parent] = widget
 
-        limit_row = ttk.Frame(parent)
+        limit_row = ttk.Frame(parent, style="Page.TFrame")
         limit_text = tk.StringVar(value="")
-        ttk.Label(limit_row, textvariable=limit_text).pack(side=tk.LEFT)
+        ttk.Label(limit_row, textvariable=limit_text, style="Page.TLabel").pack(side=tk.LEFT)
         limit_button = ttk.Button(limit_row, text="Проверить сейчас", command=self._check_limit_now)
         limit_button.pack(side=tk.RIGHT)
         self._limit_rows[mode] = (limit_row, limit_text, limit_button, panel)
