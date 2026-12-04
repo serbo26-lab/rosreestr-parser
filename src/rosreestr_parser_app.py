@@ -10077,32 +10077,55 @@ class App(tk.Tk):
         """Local light theme, without additional dependencies."""
         style = ttk.Style(self)
         style.theme_use("clam")
-        surface, ink, border = "#FFFFFF", "#1E293B", "#D7DEE8"
-        self.configure(background="#F1F5F9")
+        surface, ink, border = "#FFFFFF", "#1E293B", "#DCE3ED"
+        page, muted, accent, soft = "#F4F6FA", "#64748B", "#2563EB", "#EAF1FF"
+        self.configure(background=page)
         style.configure(".", font=("Segoe UI", 9), foreground=ink)
         style.configure("TFrame", background=surface)
         style.configure("TLabel", background=surface, foreground=ink)
+        style.configure("Page.TFrame", background=page)
+        style.configure("Page.TLabel", background=page, foreground=ink)
+        style.configure("PageMuted.TLabel", background=page, foreground=muted)
+        style.configure("Card.TFrame", background=surface, borderwidth=1, relief="solid",
+                        bordercolor=border, lightcolor=border, darkcolor=border)
+        style.configure("CardTitle.TLabel", background=surface, foreground=ink,
+                        font=("Segoe UI", 11, "bold"))
+        style.configure("CardMuted.TLabel", background=surface, foreground="#475569")
+        style.configure("TSeparator", background=border)
         style.configure("TLabelframe", background=surface, bordercolor=border,
                         lightcolor=surface, darkcolor=surface, relief="solid", borderwidth=1)
         style.configure("TLabelframe.Label", background=surface, foreground="#334155",
-                        font=("Segoe UI", 10, "bold"))
-        style.configure("TButton", background="#F8FAFC", foreground=ink, bordercolor=border,
-                        lightcolor="#F8FAFC", darkcolor="#F8FAFC", padding=(8, 3), relief="flat")
-        style.map("TButton", background=[("disabled", "#F1F5F9"), ("pressed", "#DCE7F4"), ("active", "#E8EFF8")],
-                  foreground=[("disabled", "#8793A3")], bordercolor=[("focus", "#2563EB")])
-        style.configure("Primary.TButton", background="#1D4ED8", foreground=surface,
-                        bordercolor="#1D4ED8", lightcolor="#1D4ED8", darkcolor="#1D4ED8",
+                        font=("Segoe UI", 10, "bold"), padding=(5, 1))
+        # Keep secondary buttons distinguishable on both white cards and the page background.
+        button_border = "#A8B6C9"
+        style.configure("TButton", background="#F8FAFC", foreground=ink, bordercolor=button_border,
+                        lightcolor=button_border, darkcolor=button_border,
+                        padding=(8, 3), relief="raised", borderwidth=1)
+        button_edges = [("disabled", "#DCE3ED"), ("focus", accent), ("pressed", "#849BB9"),
+                        ("active", "#91ACD1")]
+        style.map("TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#DCE7F4"), ("active", "#F3F7FF")],
+                  foreground=[("disabled", "#8793A3")], bordercolor=button_edges,
+                  lightcolor=button_edges, darkcolor=button_edges)
+        style.configure("CardAction.TButton", background=soft, foreground="#1746A2",
+                        bordercolor="#C5D7F8", lightcolor="#C5D7F8", darkcolor="#C5D7F8",
+                        font=("Segoe UI", 9, "bold"), padding=(10, 5))
+        style.map("CardAction.TButton", background=[("pressed", "#C6DAFA"), ("active", "#DCE9FF")])
+        style.configure("Primary.TButton", background=accent, foreground=surface,
+                        bordercolor=accent, lightcolor=accent, darkcolor=accent,
                         font=("Segoe UI", 9, "bold"))
-        style.map("Primary.TButton", background=[("disabled", "#DCE3ED"), ("pressed", "#1E40AF"), ("active", "#2563EB")],
-                  foreground=[("disabled", "#8491A2"), ("!disabled", surface)])
+        primary_edges = [("disabled", border), ("focus", "#173E99"), ("pressed", "#1E40AF"),
+                         ("active", "#1D4ED8"), ("!disabled", accent)]
+        style.map("Primary.TButton", background=[("disabled", "#EDF0F5"), ("pressed", "#1E40AF"), ("active", "#1D4ED8")],
+                  foreground=[("disabled", "#8491A2"), ("!disabled", surface)],
+                  bordercolor=primary_edges, lightcolor=primary_edges, darkcolor=primary_edges)
         style.configure("Section.TButton", anchor="w", padding=(8, 3))
         style.configure("Open.Section.TButton", background="#DCE9FF", foreground="#1746A2",
                         bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
                         font=("Segoe UI", 9, "bold"))
         style.map("Open.Section.TButton",
                   background=[("pressed", "#C6DAFA"), ("active", "#CFE1FF")])
-        style.configure("Stop.TButton", foreground="#991B1B")
-        style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#991B1B")])
+        style.configure("Stop.TButton", foreground="#B93845")
+        style.map("Stop.TButton", foreground=[("disabled", "#8793A3"), ("!disabled", "#B93845")])
         style.configure("TEntry", fieldbackground=surface, bordercolor=border, padding=(5, 2))
         style.configure("TCombobox", fieldbackground=surface, background="#F8FAFC",
                         bordercolor=border, padding=(5, 2), arrowsize=13)
@@ -10116,17 +10139,17 @@ class App(tk.Tk):
         for orientation in ("Vertical", "Horizontal"):
             style.configure(f"{orientation}.TScrollbar", background="#D0DAE6",
                             troughcolor="#F1F5F9", bordercolor="#F1F5F9", arrowsize=12)
-        style.configure("Sidebar.TFrame", background="#F1F5F9")
-        style.configure("Sidebar.TLabel", background="#F1F5F9", foreground="#64748B",
+        style.configure("Sidebar.TFrame", background=surface)
+        style.configure("Sidebar.TLabel", background=surface, foreground=muted,
                         font=("Segoe UI", 9, "bold"))
-        style.configure("Brand.TLabel", background="#F1F5F9", foreground="#1E293B",
+        style.configure("Brand.TLabel", background=surface, foreground=ink,
                         font=("Segoe UI", 12, "bold"))
-        style.configure("Nav.TButton", background="#F1F5F9", bordercolor="#F1F5F9",
-                        lightcolor="#F1F5F9", darkcolor="#F1F5F9", anchor="w", padding=(10, 7))
-        style.map("Nav.TButton", background=[("active", "#E2E8F0"), ("pressed", "#DCE7F4")])
-        style.configure("Selected.Nav.TButton", background="#DCE9FF", foreground="#1746A2",
-                        bordercolor="#DCE9FF", lightcolor="#DCE9FF", darkcolor="#DCE9FF",
-                        font=("Segoe UI", 9, "bold"))
+        style.configure("Nav.TButton", background=surface, foreground="#475569", bordercolor=surface,
+                        lightcolor=surface, darkcolor=surface, anchor="w", padding=(10, 7), relief="flat")
+        style.map("Nav.TButton", background=[("active", "#F3F7FF"), ("pressed", soft)])
+        style.configure("Selected.Nav.TButton", background=soft, foreground=accent,
+                        bordercolor=soft, lightcolor=soft, darkcolor=soft,
+                        font=("Segoe UI", 9, "bold"), relief="flat")
         style.map("Selected.Nav.TButton", background=[("active", "#CFE1FF"), ("pressed", "#C6DAFA")])
         # Replace clam's dotted focus ring on navigation and section controls
         # with a solid blue focus border; keyboard navigation stays available.
@@ -10151,7 +10174,7 @@ class App(tk.Tk):
 
         self.option_add("*Text.background", surface)
         self.option_add("*Text.foreground", ink)
-        self.option_add("*Text.selectBackground", "#DCE9FF")
+        self.option_add("*Text.selectBackground", soft)
         self.option_add("*Text.selectForeground", ink)
         self.option_add("*Text.highlightBackground", border)
         self.option_add("*Text.highlightColor", "#2563EB")
@@ -10172,8 +10195,30 @@ class App(tk.Tk):
         self._parser_logs = {}
         self._limit_rows = {}
 
+        # Native Tk icons keep the sidebar compact without adding a GUI dependency.
+        icon_patterns = {
+            0: (".....##.....", "....#..#....", "...#....#...", "..#......#..", ".#........#.", "##........##", "..#......#..", "..#..##..#..", "..#..##..#..", "..#..##..#..", "..########..", "............"),
+            1: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+            2: ("............", "..#######...", ".......#....", "......#.....", ".....#......", "............", "......#.....", ".....#......", "....#.......", "...#######..", "............", "............"),
+            3: ("............", ".#####.####.", ".#...#.#..#.", ".#...###..#.", ".#...#.#..#.", ".#...#.#..#.", ".#...#.#..#.", ".#####.####.", "............", "............", "............", "............"),
+            4: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+            5: ("....####....", "...#....#...", "..#......#..", ".........#..", ".......###..", "............", "..###.......", "..#.........", "..#......#..", "...#....#...", "....####....", "............"),
+            6: ("............", ".#####.####.", ".#...#.#..#.", ".#...###..#.", ".#...#.#..#.", ".#...#.#..#.", ".#...#.#..#.", ".#####.####.", "............", "............", "............", "............"),
+            7: ("....####....", "..##....##..", ".#........#.", ".#...##...#.", ".#........#.", ".#...##...#.", ".#....#...#.", ".#...##...#.", "..##....##..", "....####....", "............", "............"),
+            8: ("..#######...", "..#.....##..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..#.####.#..", "..#......#..", "..########..", "............", "............"),
+        }
+        self._nav_icons = {}
+        for index, pattern in icon_patterns.items():
+            image = tk.PhotoImage(master=self, width=16, height=12)
+            for y, line in enumerate(pattern):
+                for x, pixel in enumerate(line):
+                    if pixel == "#":
+                        image.put("#64748B", (x, y))
+            self._nav_icons[index] = image
+
         def nav(index: int, title: str, *, inset: bool = False) -> None:
             button = ttk.Button(sidebar, text=title, style="Nav.TButton",
+                                image=self._nav_icons[index], compound=tk.LEFT,
                                 command=lambda: self._select_tab(index))
             button.pack(fill=tk.X, padx=(10 if inset else 0, 0), pady=1)
             self._nav_buttons[index] = button
@@ -10195,7 +10240,7 @@ class App(tk.Tk):
         ttk.Separator(sidebar).pack(fill=tk.X, pady=(10, 6))
         nav(7, "О программе")
         ttk.Separator(shell, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y)
-        workspace = ttk.Frame(shell)
+        workspace = ttk.Frame(shell, style="Page.TFrame")
         workspace.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         workspace.rowconfigure(0, weight=1)
         workspace.columnconfigure(0, weight=1)
@@ -10203,14 +10248,14 @@ class App(tk.Tk):
 
     def _make_scrollable_tab(self, workspace: ttk.Frame, title: str, *, pinned: bool = False) -> ttk.Frame:
         """Independent scroll state per page, with optional fixed parser footer."""
-        outer = ttk.Frame(workspace)
+        outer = ttk.Frame(workspace, style="Page.TFrame")
         self._pages.append(outer)
         if pinned:
-            footer = ttk.Frame(outer, padding=(12, 3, 12, 5))
+            footer = ttk.Frame(outer, style="Page.TFrame", padding=(12, 3, 12, 5))
             footer.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=True)
             ttk.Separator(outer).pack(side=tk.BOTTOM, fill=tk.X)
 
-        viewport = ttk.Frame(outer)
+        viewport = ttk.Frame(outer, style="Page.TFrame")
         if pinned:
             viewport.configure(height=300)
             viewport.grid_propagate(False)
@@ -10219,13 +10264,13 @@ class App(tk.Tk):
             viewport.pack(fill=tk.BOTH, expand=True)
         viewport.rowconfigure(0, weight=1)
         viewport.columnconfigure(0, weight=1)
-        canvas = tk.Canvas(viewport, highlightthickness=0, background="#FFFFFF")
+        canvas = tk.Canvas(viewport, highlightthickness=0, background="#F4F6FA")
         scrollbar = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=canvas.yview)
         horizontal = ttk.Scrollbar(viewport, orient=tk.HORIZONTAL, command=canvas.xview)
         canvas.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
         canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
-        content = ttk.Frame(canvas, padding=(14, 8, 14, 8))
+        content = ttk.Frame(canvas, style="Page.TFrame", padding=(14, 8, 14, 8))
         if pinned:
             self._page_footers[content] = footer
             self._parser_layouts[content] = (outer, canvas, footer, horizontal)
@@ -10280,12 +10325,21 @@ class App(tk.Tk):
         body = ttk.Frame(group)
         return group, header, body
 
+    def _make_titled_card(self, parent, title: str, *, padding=(8, 6)):
+        """A continuous card border, with the heading above the existing form contents."""
+        px, py = padding if isinstance(padding, tuple) else (padding, padding)
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(max(8, px), max(5, py)))
+        ttk.Label(card, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 5))
+        content = ttk.Frame(card)
+        content.pack(fill=tk.BOTH, expand=True)
+        return card, content
+
     def _make_collapsible_section(self, group, title: str, *, visible: bool = False):
         """Keep all section buttons together; expand contents at full width below."""
         _, header, container = group
         idx = len(header.winfo_children())
         state = {"visible": bool(visible)}
-        body = ttk.LabelFrame(container, text=title, padding=(8, 6))
+        body, content = self._make_titled_card(container, title, padding=(8, 6))
 
         def refresh():
             toggle_btn.configure(text=("▾ " if state["visible"] else "▸ ") + title,
@@ -10313,7 +10367,7 @@ class App(tk.Tk):
         self._section_buttons[(header, title)] = toggle_btn
         toggle_btn._section_body = body
         refresh()
-        return body, toggle
+        return content, toggle
 
     def _select_tab(self, tab_index: int) -> None:
         if not 0 <= tab_index < len(self._pages):
@@ -10413,18 +10467,19 @@ class App(tk.Tk):
         )
         subtitle.pack(anchor="w", pady=(0, 14))
 
-        cards = ttk.Frame(frm)
+        cards = ttk.Frame(frm, style="Page.TFrame")
         cards.pack(fill=tk.X)
         cards.columnconfigure(0, weight=1, uniform="home_card")
         cards.columnconfigure(1, weight=1, uniform="home_card")
 
         def card(row: int, col: int, title_text: str, body_text: str, open_text: str, tab_index: int, wiki_index: int | None = None) -> None:
-            box = ttk.LabelFrame(cards, text=title_text, padding=(12, 10))
-            box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0), pady=(0, 10))
-            ttk.Label(box, text=body_text, wraplength=350, justify="left").pack(anchor="w", pady=(0, 10))
+            box = ttk.Frame(cards, style="Card.TFrame", padding=(16, 13))
+            box.grid(row=row, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0), pady=(0, 12))
+            ttk.Label(box, text=title_text, style="CardTitle.TLabel", wraplength=350, justify="left").pack(anchor="w", pady=(0, 7))
+            ttk.Label(box, text=body_text, style="CardMuted.TLabel", wraplength=350, justify="left").pack(anchor="w", pady=(0, 13))
             btns = ttk.Frame(box)
-            btns.pack(fill=tk.X)
-            ttk.Button(btns, text=open_text, command=lambda: self._select_tab(tab_index)).pack(side=tk.LEFT, padx=(0, 8))
+            btns.pack(side=tk.BOTTOM, fill=tk.X)
+            ttk.Button(btns, text=open_text, style="CardAction.TButton", command=lambda: self._select_tab(tab_index)).pack(side=tk.LEFT, padx=(0, 8))
             if wiki_index is not None:
                 ttk.Button(btns, text="Открыть WIKI", command=lambda: self._select_tab(wiki_index)).pack(side=tk.LEFT)
 
@@ -10552,24 +10607,27 @@ class App(tk.Tk):
         buttons = {}
         setattr(self, prefix + "_buttons", buttons)
         select = self._select_snt_transport if snt else self._select_oss_transport
-        row = ttk.Frame(parent)
-        row.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(row, text="Способ работы:").pack(side=tk.LEFT, padx=(0, 8))
-        segment = tk.Frame(row, background="#D7DEE8", padx=1, pady=1)
-        segment.pack(side=tk.LEFT)
+        row = ttk.Frame(parent, style="Card.TFrame", padding=(10, 7))
+        row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row, text="Способ работы",
+                  style="CardTitle.TLabel").pack(anchor="w", pady=(0, 6))
+        segment = tk.Frame(row, background="#FFFFFF")
+        segment.pack(fill=tk.X)
+        for col in (0, 1):
+            segment.grid_columnconfigure(col, weight=1, uniform="transport_choice")
         for col, quiet in enumerate((True, False)):
             btn = tk.Button(segment, command=lambda q=quiet: select(q),
                             relief="flat", borderwidth=0, highlightthickness=1,
-                            highlightcolor="#1D4ED8", padx=9, pady=3,
-                            font=("Segoe UI", 9), takefocus=True, cursor="hand2")
-            btn.grid(row=0, column=col, padx=(0, 1) if col == 0 else (1, 0))
+                            highlightcolor="#1D4ED8", padx=12, pady=6,
+                            anchor="w", justify="left", font=("Segoe UI", 9), takefocus=True, cursor="hand2")
+            btn.grid(row=0, column=col, sticky="nsew", padx=(0, 4) if col == 0 else (4, 0))
             btn.bind("<Return>", lambda _event, q=quiet: (select(q), "break")[1])
             btn.bind("<Left>", lambda _event: (select(True), buttons[True].focus_set(), "break")[-1])
             btn.bind("<Right>", lambda _event: (select(False), buttons[False].focus_set(), "break")[-1])
             buttons[quiet] = btn
         hint_var = tk.StringVar(value="")
-        hint_label = ttk.Label(row, textvariable=hint_var, foreground="#555555", wraplength=400)
-        hint_label.pack(side=tk.LEFT, padx=(10, 0), fill=tk.X, expand=True)
+        hint_label = ttk.Label(row, textvariable=hint_var, foreground="#555555", wraplength=680)
+        hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
         # A fixed text wrap avoids circular requested-width changes during resizing.
         setattr(self, prefix + "_hint_var", hint_var)
         setattr(self, prefix + "_hint_label", hint_label)
@@ -10603,12 +10661,19 @@ class App(tk.Tk):
         for quiet, btn in self._transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
-            btn.configure(text=("✓  " if active else "    ") + heading,
+            detail = "Запросы через API в авторизованной сессии" if quiet else "Поиск через видимый браузер"
+            bg, fg = ("#EAF1FF", "#1746A2") if active else ("#FFFFFF", "#334155")
+            btn.configure(text=("✓  " if active else "○  ") + heading + "\n     " + detail,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
-                          activebackground="#1D4ED8" if active else "#E2E8F0",
-                          activeforeground=fg, highlightbackground=bg)
+                          activebackground="#DCE9FF" if active else "#F4F6FA",
+                          activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
+        if hasattr(self, "_visual_speed_frame"):
+            frame = self._visual_speed_frame
+            if selected and frame.winfo_manager():
+                frame.pack_forget()
+            elif not selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X)
         if hasattr(self, "_api_speed_frame"):
             frame = self._api_speed_frame
             if selected and not frame.winfo_manager():
@@ -10623,24 +10688,23 @@ class App(tk.Tk):
                 cfg["oss_export_format"] = OSS_EXPORT_FORMATS.get(self.oss_export_format_var.get(), "burmistr")
             if hasattr(self, "include_unnumbered_var"):
                 cfg["include_unnumbered_house_objects"] = self.include_unnumbered_var.get()
-            if hasattr(self, "pause_preset_var"):
-                cfg["pause_preset"] = self.pause_preset_var.get()
-            for key in ("quiet_api_interval_seconds", "quiet_limit_initial_seconds", "quiet_limit_repeat_seconds"):
-                if key in self.vars:
-                    cfg[key] = self.vars[key].get()
             if not quiet_api_enabled(cfg):
                 hint = "Для выбранного формата или задачи тихий режим недоступен. Выберите визуальный режим."
                 color = "#B45309"
             else:
-                hint = (f"Доли из API • интервал: {quiet_api_interval(cfg):g} сек. • "
-                        f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
-                        f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+                hint = ("Получение фактических долей в праве собственности.\n"
+                        "При ограничении запросов возможны паузы, обычно до 10 минут.")
                 color = "#555555"
         else:
-            hint = "Видимый браузер; имитация ручного поиска."
+            hint = ""
             color = "#555555"
         self._transport_hint_var.set(hint)
         self._transport_hint_label.configure(foreground=color)
+        if hint:
+            if not self._transport_hint_label.winfo_manager():
+                self._transport_hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
+        else:
+            self._transport_hint_label.pack_forget()
 
     def _build_snt_transport_switch(self, parent) -> None:
         self._build_transport_switch(parent, snt=True)
@@ -10666,12 +10730,19 @@ class App(tk.Tk):
         for quiet, btn in self._snt_transport_buttons.items():
             active = quiet == selected
             heading = "Тихий (API)" if quiet else "Визуальный (ручной)"
-            bg, fg = ("#2563EB", "#FFFFFF") if active else ("#F5F7FA", "#334155")
-            btn.configure(text=("✓  " if active else "    ") + heading,
+            detail = "Запросы через API в авторизованной сессии" if quiet else "Поиск через видимый браузер"
+            bg, fg = ("#EAF1FF", "#1746A2") if active else ("#FFFFFF", "#334155")
+            btn.configure(text=("✓  " if active else "○  ") + heading + "\n     " + detail,
                           font=("Segoe UI", 9, "bold" if active else "normal"),
                           background=bg, foreground=fg, disabledforeground=fg,
-                          activebackground="#1D4ED8" if active else "#E2E8F0",
-                          activeforeground=fg, highlightbackground=bg)
+                          activebackground="#DCE9FF" if active else "#F4F6FA",
+                          activeforeground=fg, highlightbackground="#2563EB" if active else "#CBD5E1")
+        if hasattr(self, "_snt_visual_speed_frame"):
+            frame = self._snt_visual_speed_frame
+            if selected and frame.winfo_manager():
+                frame.pack_forget()
+            elif not selected and not frame.winfo_manager():
+                frame.pack(fill=tk.X)
         if hasattr(self, "_snt_api_speed_frame"):
             frame = self._snt_api_speed_frame
             if selected and not frame.winfo_manager():
@@ -10679,21 +10750,18 @@ class App(tk.Tk):
             elif not selected and frame.winfo_manager():
                 frame.pack_forget()
         if selected:
-            cfg = dict(self.cfg, parser_mode="snt", snt_quiet_api_mode=True)
-            if hasattr(self, "snt_pause_preset_var"):
-                cfg["pause_preset"] = self.snt_pause_preset_var.get()
-            for key in ("snt_quiet_api_interval_seconds", "snt_quiet_limit_initial_seconds", "snt_quiet_limit_repeat_seconds"):
-                if key in self.snt_vars:
-                    cfg[key] = self.snt_vars[key].get()
-            hint = (f"Интервал API: {quiet_api_interval(cfg):g} сек. • "
-                    f"Ожидание лимита: {quiet_limit_delay(cfg, 1, None) / 60:g} мин., "
-                    f"далее {quiet_limit_delay(cfg, 2, None) / 60:g} мин.")
+            hint = "При ограничении запросов возможны паузы, обычно до 10 минут."
             color = "#555555"
         else:
-            hint = "Видимый браузер; имитация ручного поиска."
+            hint = ""
             color = "#555555"
         self._snt_transport_hint_var.set(hint)
         self._snt_transport_hint_label.configure(foreground=color)
+        if hint:
+            if not self._snt_transport_hint_label.winfo_manager():
+                self._snt_transport_hint_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
+        else:
+            self._snt_transport_hint_label.pack_forget()
 
     def _refresh_oss_mode_ui(self, *_args) -> None:
         mode_label = getattr(self, "parser_mode_var", tk.StringVar(value="Реестр для ОСС")).get()
@@ -10777,12 +10845,12 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             var_map[key] = var
         entry = ttk.Entry(parent, textvariable=var, width=width, state="readonly" if readonly else "normal")
-        entry.grid(row=row, column=1, sticky="ew", pady=2)
+        entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=2)
         self.bind_editable_widget(entry)
         if browse:
             func = browse_func or self._browse
             btn = ttk.Button(parent, text="Выбрать…", command=lambda: func(key, browse))
-            btn.grid(row=row, column=2, sticky="w", padx=6)
+            btn.grid(row=row, column=2, sticky="nsw", padx=6, pady=2)
             if not hasattr(self, "_browse_buttons"):
                 self._browse_buttons = {}
             self._browse_buttons[key] = btn
@@ -10831,26 +10899,26 @@ class App(tk.Tk):
         title = ttk.Label(frm, text="ОСС / МКД — парсинг", font=("Segoe UI", 18, "bold"))
         title.pack(anchor="w", pady=(0, 4))
         self._build_oss_transport_switch(frm)
-        profile_bar = ttk.LabelFrame(frm, text="Профиль", padding=(6, 3))
-        profile_bar.pack(fill=tk.X, pady=(0, 4))
+        profile_card, profile_bar = self._make_titled_card(frm, "Профиль", padding=(6, 3))
+        profile_card.pack(fill=tk.X, pady=(0, 4))
 
         profile_row = ttk.Frame(profile_bar)
         profile_row.pack(fill=tk.X)
         self.profile_var = tk.StringVar(value="")
         self.profile_combo = ttk.Combobox(profile_row, textvariable=self.profile_var, width=22, state="readonly")
-        self.profile_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.profile_combo.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
         profile_actions = ttk.Frame(profile_row)
-        profile_actions.pack(side=tk.RIGHT)
+        profile_actions.pack(side=tk.RIGHT, fill=tk.Y)
         for caption, command in (
             ("Загрузить", self.load_profile), ("Сохранить как…", self.save_profile),
             ("Обновить", self.refresh_profiles), ("Удалить", self.delete_profile),
             ("Папка профилей", self.open_profiles_folder), ("Папка прогресса", self.open_state_folder),
         ):
-            ttk.Button(profile_actions, text=caption, command=command).pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Button(profile_actions, text=caption, command=command).pack(side=tk.LEFT, fill=tk.Y, padx=(4, 0))
         self.refresh_profiles()
 
-        main_box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
-        main_box.pack(fill=tk.X, pady=(0, 4))
+        main_card, main_box = self._make_titled_card(frm, "Основные поля", padding=(6, 3))
+        main_card.pack(fill=tk.X, pady=(0, 4))
         main_grid = ttk.Frame(main_box)
         main_grid.pack(fill=tk.X)
         main_grid.columnconfigure(1, weight=1)
@@ -10898,8 +10966,8 @@ class App(tk.Tk):
 
         settings_group = self._make_settings_group(frm)
         cad_queue_section, _toggle_cad_queue = self._make_collapsible_section(settings_group, "Парсинг по готовому списку кадастровых номеров", visible=False)
-        cad_queue_box = ttk.LabelFrame(cad_queue_section, text="Excel/TXT со списком КН", padding=(8, 6))
-        cad_queue_box.pack(fill=tk.X, pady=(0, 8))
+        cad_queue_card, cad_queue_box = self._make_titled_card(cad_queue_section, "Excel/TXT со списком КН", padding=(8, 6))
+        cad_queue_card.pack(fill=tk.X, pady=(0, 8))
         cad_queue_grid = ttk.Frame(cad_queue_box)
         cad_queue_grid.pack(fill=tk.X)
         cad_queue_grid.columnconfigure(1, weight=1)
@@ -10910,9 +10978,9 @@ class App(tk.Tk):
             cad_queue_var = tk.StringVar(value=str(self.cfg.get("cadastral_queue_file_path", "")))
             self.vars["cadastral_queue_file_path"] = cad_queue_var
         self.cadastral_queue_file_entry = ttk.Entry(cad_queue_grid, textvariable=cad_queue_var, width=56)
-        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        self.cadastral_queue_file_entry.grid(row=0, column=1, sticky="nsew", pady=4)
         self.bind_editable_widget(self.cadastral_queue_file_entry)
-        ttk.Button(cad_queue_grid, text="Выбрать…", command=lambda: self._browse("cadastral_queue_file_path", "file")).grid(row=0, column=2, sticky="w", padx=(6, 6), pady=4)
+        ttk.Button(cad_queue_grid, text="Выбрать…", command=lambda: self._browse("cadastral_queue_file_path", "file")).grid(row=0, column=2, sticky="nsw", padx=(6, 6), pady=4)
         cad_queue_actions = ttk.Frame(cad_queue_grid)
         cad_queue_actions.grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 3))
         ttk.Button(cad_queue_actions, text="Проверить файл списка КН", command=self.preview_cadastral_queue_file).pack(side=tk.LEFT, padx=(0, 6))
@@ -10942,17 +11010,17 @@ class App(tk.Tk):
         self.try_variants_check = ttk.Checkbutton(advanced_grid, text="Пробовать варианты номера (кв / квартира / пом. / помещение / №)", variable=self.try_variants_var)
         self.try_variants_check.grid(row=1, column=0, sticky="w", pady=2)
         self.strict_street_var = tk.BooleanVar(value=bool(self.cfg.get("strict_street_match", False)))
-        ttk.Checkbutton(advanced_grid, text="Строго совпадать улице (не смешивать похожие названия)", variable=self.strict_street_var).grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(advanced_grid, text="Точное совпадение названия улицы", variable=self.strict_street_var).grid(row=2, column=0, sticky="w", pady=2)
         self.strict_house_var = tk.BooleanVar(value=bool(self.cfg.get("strict_house_match", True)))
-        ttk.Checkbutton(advanced_grid, text="Строго совпадать номеру дома", variable=self.strict_house_var).grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Checkbutton(advanced_grid, text="Точное совпадение номера дома", variable=self.strict_house_var).grid(row=3, column=0, sticky="w", pady=2)
         self.include_unnumbered_var = tk.BooleanVar(value=bool(self.cfg.get("include_unnumbered_house_objects", False)))
-        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Искать помещения без номеров (адрес дома после диапазона)", variable=self.include_unnumbered_var)
+        self.include_unnumbered_check = ttk.Checkbutton(advanced_grid, text="Искать помещения без номеров", variable=self.include_unnumbered_var)
         self.include_unnumbered_check.grid(row=4, column=0, sticky="w", pady=2)
 
         self.auto_output_filename_var = tk.BooleanVar(value=bool(self.cfg.get("auto_output_filename", True)))
         ttk.Checkbutton(advanced_grid, text="Автоимя итогового файла по адресу дома", variable=self.auto_output_filename_var).grid(row=0, column=1, sticky="w", padx=(30, 0), pady=2)
         self.resume_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("resume_enabled", True)))
-        ttk.Checkbutton(advanced_grid, text="Продолжение с места: использовать файл прогресса", variable=self.resume_enabled_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
+        ttk.Checkbutton(advanced_grid, text="Продолжение с места", variable=self.resume_enabled_var).grid(row=1, column=1, sticky="w", padx=(30, 0), pady=2)
         self.skip_done_units_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_units", True)))
         ttk.Checkbutton(advanced_grid, text="Пропускать уже обработанные номера помещений", variable=self.skip_done_units_var).grid(row=2, column=1, sticky="w", padx=(30, 0), pady=2)
         self.skip_done_cadastrals_var = tk.BooleanVar(value=bool(self.cfg.get("skip_done_cadastrals", True)))
@@ -10964,7 +11032,7 @@ class App(tk.Tk):
         service_grid.columnconfigure(1, weight=1)
         self._add_labeled_entry(service_grid, 0, "Шаблон Excel", "template_path", var_map=self.vars, browse="file")
         self._add_labeled_entry(service_grid, 1, "Папка браузерного профиля", "browser_profile_dir", var_map=self.vars, browse="dir")
-        self._add_labeled_entry(service_grid, 2, "Браузер: Chrome / Edge / по умолчанию", "browser_channel", var_map=self.vars, width=20)
+        self._add_labeled_entry(service_grid, 2, "Браузер", "browser_channel", var_map=self.vars, width=20)
         self._add_labeled_entry(service_grid, 3, "Адрес сервиса Росреестра", "service_url", var_map=self.vars)
         ttk.Label(service_grid, text="Служебный файл прогресса").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         self.progress_path_var = tk.StringVar(value="")
@@ -10976,7 +11044,7 @@ class App(tk.Tk):
 
         settings_group[0].pack(fill=tk.X, pady=(3, 0))
         manual_speed, _toggle_speed = self._make_collapsible_section(settings_group, "Ручные настройки скорости", visible=False)
-        speed_grid = ttk.Frame(manual_speed)
+        speed_grid = self._visual_speed_frame = ttk.Frame(manual_speed)
         speed_grid.pack(fill=tk.X)
         option_fields = [
             ("Мин. задержка, сек", "pause_min_seconds"),
@@ -10997,7 +11065,7 @@ class App(tk.Tk):
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
             self.bind_editable_widget(opt_entry)
-        api_speed = self._api_speed_frame = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
+        self._api_speed_frame, api_speed = self._make_titled_card(manual_speed, "Только тихий режим API", padding=(8, 4))
         ttk.Label(api_speed, text="Интервал после ответа: Быстро 2 / Обычно 3 / Медленно 5 сек.").grid(row=0, column=0, columnspan=2, sticky="w")
         for idx, (label, key) in enumerate([
             ("Интервал API, сек (только Пользовательский; от 2)", "quiet_api_interval_seconds"),
@@ -11010,7 +11078,7 @@ class App(tk.Tk):
             entry = ttk.Entry(api_speed, textvariable=var, width=8)
             entry.grid(row=idx, column=1, sticky="w", pady=2)
             self.bind_editable_widget(entry)
-        ttk.Label(api_speed, text="При временном лимите очередь ожидает; число повторов не ограничено. Retry-After учитывается.").grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(api_speed, text="При ограничении запросов парсинг автоматически возобновляется после ожидания.").grid(row=4, column=0, columnspan=2, sticky="w")
         self._bind_speed_controls(self.pause_preset_var, self.vars)
         for var in (self.pause_preset_var, self.oss_export_format_var, self.include_unnumbered_var,
                     self.vars["quiet_api_interval_seconds"], self.vars["quiet_limit_initial_seconds"],
@@ -11051,6 +11119,12 @@ class App(tk.Tk):
         self._build_about_ui(about_tab)
         self._build_wiki_ui(wiki_oss_tab, title_text="WIKI ОСС / МКД", wiki_filename="wiki_oss.md", prefix="wiki_oss")
         self._build_wiki_ui(wiki_snt_tab, title_text="WIKI СНТ / земли", wiki_filename="wiki_snt.md", prefix="wiki_snt")
+        # Only direct page labels use the workspace background; form labels stay on white cards.
+        for page_content in (home_tab, parser_tab, match_tab, wiki_oss_tab, snt_tab,
+                             snt_update_tab, wiki_snt_tab, about_tab, gsk_tab):
+            for child in page_content.winfo_children():
+                if isinstance(child, ttk.Label):
+                    child.configure(style="Page.TLabel")
         self.update_progress_label()
         self.update_snt_progress_label()
 
@@ -11136,8 +11210,8 @@ class App(tk.Tk):
             "Программа работает с бесплатными справочными сведениями, не заказывает платные выписки и не выполняет юридически значимых действий.",
         )
 
-        info_frame = ttk.LabelFrame(frm, text="О программе", padding=(10, 8))
-        info_frame.pack(fill=tk.X, pady=(0, 12))
+        info_card, info_frame = self._make_titled_card(frm, "О программе", padding=(10, 8))
+        info_card.pack(fill=tk.X, pady=(0, 12))
         for paragraph in intro:
             ttk.Label(info_frame, text=paragraph, wraplength=740, justify="left").pack(
                 anchor="w", fill=tk.X, pady=(0, 6)
@@ -11156,8 +11230,8 @@ class App(tk.Tk):
         self.about_menu = tk.Menu(self, tearoff=0)
         self.about_menu.add_command(label="Копировать всё", command=self.copy_about_text)
 
-        update_frame = ttk.LabelFrame(frm, text="Обновления и репозиторий", padding=(10, 8))
-        update_frame.pack(fill=tk.X, pady=(0, 10))
+        update_card, update_frame = self._make_titled_card(frm, "Обновления и репозиторий", padding=(10, 8))
+        update_card.pack(fill=tk.X, pady=(0, 10))
 
         self.update_status_var = tk.StringVar(value=f"Текущая версия: {APP_TITLE}")
         ttk.Label(update_frame, textvariable=self.update_status_var, wraplength=760, justify="left").grid(row=0, column=0, columnspan=5, sticky="ew", pady=(0, 8))
@@ -11166,21 +11240,14 @@ class App(tk.Tk):
         ttk.Button(update_frame, text="Скачать и установить обновление", command=self.download_and_install_update).grid(row=1, column=1, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть репозиторий", command=self.open_repository_url).grid(row=1, column=2, sticky="w", padx=(0, 8), pady=2)
         ttk.Button(update_frame, text="Открыть страницу релиза", command=self.open_release_url).grid(row=1, column=3, sticky="w", padx=(0, 8), pady=2)
-        ttk.Button(update_frame, text="Открыть config.json", command=self.open_config_file).grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Button(update_frame, text="Открыть файл настроек", command=self.open_config_file).grid(row=2, column=0, sticky="w", pady=2)
 
-        repo_url = str(self.cfg.get("repository_url") or "").strip()
-        manifest_url = str(self.cfg.get("update_manifest_url") or "").strip()
-
-        repo_text = repo_url or "не задано"
-        manifest_text = manifest_url or "не задано"
-        ttk.Label(update_frame, text=f"Репозиторий: {repo_text}", wraplength=760).grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 2))
-        ttk.Label(update_frame, text=f"Manifest обновлений: {manifest_text}", wraplength=760).grid(row=4, column=0, columnspan=5, sticky="ew", pady=2)
         update_frame.columnconfigure(3, weight=1)
 
         self.last_update_info: dict[str, Any] = {}
 
-        support_frame = ttk.LabelFrame(frm, text="Поддержать проект", padding=(12, 10))
-        support_frame.pack(fill=tk.X, pady=(0, 12))
+        support_card, support_frame = self._make_titled_card(frm, "Поддержать проект", padding=(12, 10))
+        support_card.pack(fill=tk.X, pady=(0, 12))
         ttk.Label(
             support_frame,
             text="Если парсер вам полезен, вы можете поддержать его дальнейшую разработку.",
@@ -11380,7 +11447,7 @@ class App(tk.Tk):
 
             bat_path = self._write_update_apply_bat(update_root, latest_version)
             self.update_status_var.set(
-                f"Обновление скачано и проверено.\nZIP: {zip_path}\nSHA256: {actual_sha}\n\n"
+                "Обновление успешно скачано и проверено.\n\n"
                 "Сейчас программа закроется, применит обновление и запустится снова."
             )
             self.update_idletasks()
@@ -11486,7 +11553,7 @@ class App(tk.Tk):
         manifest_url = str(self.cfg.get("update_manifest_url") or "").strip()
         if not manifest_url:
             self.update_status_var.set(
-                "Manifest обновлений не задан. После создания публичного GitHub-репозитория укажите update_manifest_url в config.json."
+                "Источник обновлений не настроен."
             )
             return
         self.update_status_var.set("Проверяю обновление...")
@@ -11661,26 +11728,26 @@ class App(tk.Tk):
         title = ttk.Label(frm, text=title_text, font=("Segoe UI", 18, "bold"))
         title.pack(anchor="w", pady=(0, 8))
 
-        nav = ttk.LabelFrame(frm, text="Навигация", padding=(8, 6))
-        nav.pack(fill=tk.X, pady=(0, 8))
+        nav_card, nav = self._make_titled_card(frm, "Навигация", padding=(8, 6))
+        nav_card.pack(fill=tk.X, pady=(0, 8))
 
         ttk.Label(nav, text="Раздел").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
         section_var = tk.StringVar(value="")
         setattr(self, f"{prefix}_section_var", section_var)
         section_combo = ttk.Combobox(nav, textvariable=section_var, state="readonly", width=58)
         setattr(self, f"{prefix}_section_combo", section_combo)
-        section_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=3)
+        section_combo.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=3)
         section_combo.bind("<<ComboboxSelected>>", lambda _e, p=prefix: self.goto_wiki_section(p))
-        ttk.Button(nav, text="Перейти", command=lambda p=prefix: self.goto_wiki_section(p)).grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Button(nav, text="Перейти", command=lambda p=prefix: self.goto_wiki_section(p)).grid(row=0, column=2, sticky="nsw", pady=3)
 
         ttk.Label(nav, text="Поиск").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
         search_var = tk.StringVar(value="")
         setattr(self, f"{prefix}_search_var", search_var)
         search_entry = ttk.Entry(nav, textvariable=search_var)
-        search_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=3)
+        search_entry.grid(row=1, column=1, sticky="nsew", padx=(0, 8), pady=3)
         search_entry.bind("<Return>", lambda _e, p=prefix: (self.search_wiki_text(p), "break"))
-        ttk.Button(nav, text="Найти", command=lambda p=prefix: self.search_wiki_text(p)).grid(row=1, column=2, sticky="w", pady=3)
-        ttk.Button(nav, text="Сбросить поиск", command=lambda p=prefix: self.clear_wiki_search(p)).grid(row=1, column=3, sticky="w", padx=(8, 0), pady=3)
+        ttk.Button(nav, text="Найти", command=lambda p=prefix: self.search_wiki_text(p)).grid(row=1, column=2, sticky="nsw", pady=3)
+        ttk.Button(nav, text="Сбросить поиск", command=lambda p=prefix: self.clear_wiki_search(p)).grid(row=1, column=3, sticky="nsw", padx=(8, 0), pady=3)
         nav.columnconfigure(1, weight=1)
 
         wiki_frame = ttk.Frame(frm)
@@ -11772,14 +11839,14 @@ class App(tk.Tk):
 
         info = ttk.Label(
             frm,
-            text="Земельные участки СНТ/ДНТ/СТ/ДСК; не найденные можно перепроверить.",
+            text="Сбор сведений о земельных участках и зданиях СНТ, ДНТ, СТ и ДСК.",
             wraplength=1040,
             foreground="#555555",
         )
         info.pack(anchor="w", pady=(0, 4))
 
-        main_box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
-        main_box.pack(fill=tk.X, pady=(0, 4))
+        main_card, main_box = self._make_titled_card(frm, "Основные поля", padding=(6, 3))
+        main_card.pack(fill=tk.X, pady=(0, 4))
         grid = ttk.Frame(main_box)
         grid.pack(fill=tk.X)
         grid.columnconfigure(1, weight=1)
@@ -11830,7 +11897,7 @@ class App(tk.Tk):
         service_grid.columnconfigure(1, weight=1)
         self._add_labeled_entry(service_grid, 0, "Шаблон Excel СНТ", "snt_template_path", var_map=self.snt_vars, browse="file", browse_func=self._browse_snt)
         self._add_labeled_entry(service_grid, 1, "Папка браузерного профиля", "browser_profile_dir", var_map=self.snt_vars, browse="dir", browse_func=self._browse_snt)
-        self._add_labeled_entry(service_grid, 2, "Браузер: Chrome / Edge / по умолчанию", "browser_channel", var_map=self.snt_vars, width=20, browse_func=self._browse_snt)
+        self._add_labeled_entry(service_grid, 2, "Браузер", "browser_channel", var_map=self.snt_vars, width=20, browse_func=self._browse_snt)
         self._add_labeled_entry(service_grid, 3, "Адрес сервиса Росреестра", "service_url", var_map=self.snt_vars, browse_func=self._browse_snt)
         ttk.Label(service_grid, text="Служебный файл прогресса").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=4)
         self.snt_progress_path_var = tk.StringVar(value="")
@@ -11842,7 +11909,7 @@ class App(tk.Tk):
 
         settings_group[0].pack(fill=tk.X, pady=(3, 0))
         manual_speed, _toggle_snt_speed = self._make_collapsible_section(settings_group, "Ручные настройки скорости", visible=False)
-        speed_grid = ttk.Frame(manual_speed)
+        speed_grid = self._snt_visual_speed_frame = ttk.Frame(manual_speed)
         speed_grid.pack(fill=tk.X)
         snt_speed_fields = [
             ("Мин. задержка, сек", "pause_min_seconds"),
@@ -11861,7 +11928,7 @@ class App(tk.Tk):
             opt_entry = ttk.Entry(speed_grid, textvariable=var, width=8)
             opt_entry.grid(row=row, column=col + 1, padx=(0, 14), pady=3, sticky="w")
             self.bind_editable_widget(opt_entry)
-        api_speed = self._snt_api_speed_frame = ttk.LabelFrame(manual_speed, text="Только тихий режим API", padding=(8, 4))
+        self._snt_api_speed_frame, api_speed = self._make_titled_card(manual_speed, "Только тихий режим API", padding=(8, 4))
         ttk.Label(api_speed, text="Интервал после ответа: Быстро 2 / Обычно 3 / Медленно 5 сек.").grid(row=0, column=0, columnspan=2, sticky="w")
         for idx, (label, key) in enumerate([
             ("Интервал API, сек (только Пользовательский; от 2)", "snt_quiet_api_interval_seconds"),
@@ -11897,13 +11964,13 @@ class App(tk.Tk):
 
     def _build_gsk_ui(self, frm: ttk.Frame) -> None:
         ttk.Label(frm, text="ГСК — парсинг", font=("Segoe UI", 18, "bold")).pack(anchor="w", pady=(0, 8))
-        ttk.Label(frm, text="Тихий API (экспериментальный): земельные участки и гаражи, зарегистрированные как здания/ОКС. Помещения пока фиксируются в спорных результатах. Настройки и прогресс независимы от СНТ.",
+        ttk.Label(frm, text="Сбор сведений о земельных участках и гаражах в тихом режиме. Гаражи, зарегистрированные как помещения, включаются в спорные результаты.",
                   wraplength=740, foreground="#555555").pack(anchor="w", pady=(0, 4))
         saved = self.cfg.get("gsk_settings")
         saved = saved if isinstance(saved, dict) else {}
         self.gsk_vars = {}
-        box = ttk.LabelFrame(frm, text="Основные поля", padding=(6, 3))
-        box.pack(fill=tk.X, pady=(0, 4))
+        main_card, box = self._make_titled_card(frm, "Основные поля", padding=(6, 3))
+        main_card.pack(fill=tk.X, pady=(0, 4))
         box.columnconfigure(1, weight=1)
         fields = (
             ("city", "Город / населённый пункт", ""),
@@ -11919,10 +11986,12 @@ class App(tk.Tk):
         for idx, (key, label, default) in enumerate(fields):
             row = idx if idx < 3 else idx + 1
             self.gsk_vars[key] = tk.StringVar(value=str(saved.get(key, default)))
-            self._add_labeled_entry(box, row, label, key, var_map=self.gsk_vars)
-        ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=6, column=2, padx=6)
-        opts = ttk.LabelFrame(frm, text="Настройки поиска", padding=(6, 4))
-        opts.pack(fill=tk.X, pady=(0, 6))
+            entry = self._add_labeled_entry(box, row, label, key, var_map=self.gsk_vars)
+            if key == "output":
+                entry.grid_configure(sticky="nsew")
+        ttk.Button(box, text="Выбрать…", command=self._browse_gsk_output).grid(row=6, column=2, sticky="nsw", padx=6, pady=2)
+        opts_card, opts = self._make_titled_card(frm, "Настройки поиска", padding=(6, 4))
+        opts_card.pack(fill=tk.X, pady=(0, 6))
         self.gsk_checks = {}
         for idx, (key, label, default) in enumerate((
             ("range", "Перебирать номера по диапазону", True),
@@ -12292,7 +12361,7 @@ class App(tk.Tk):
 
         info = ttk.Label(
             frm,
-            text="Берёт старый рабочий реестр СНТ и новый result после парсинга. Обновляет поля Росреестра, переносит пользовательские колонки и не удаляет ручные данные.",
+            text="Обновление рабочего реестра СНТ по результатам парсинга с сохранением пользовательских данных.",
             wraplength=760,
         )
         info.pack(anchor="w", pady=(0, 10))
@@ -12306,18 +12375,18 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.snt_update_vars[key] = var
             entry = ttk.Entry(grid, textvariable=var, width=32)
-            entry.grid(row=row, column=1, sticky="ew", pady=5)
+            entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
-                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_snt_update(key, browse)).grid(row=row, column=2, sticky="w", padx=6)
+                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_snt_update(key, browse)).grid(row=row, column=2, sticky="nsw", padx=6, pady=5)
 
         grid.columnconfigure(1, weight=1)
         add_row(0, "Старый рабочий реестр СНТ", "snt_update_old_registry_path", browse="file")
-        add_row(1, "Новый result после парсинга СНТ", "snt_update_new_result_path", browse="file")
+        add_row(1, "Новый реестр после парсинга СНТ", "snt_update_new_result_path", browse="file")
         add_row(2, "Итоговый актуализированный файл", "snt_update_output_path", browse="save")
 
-        opts = ttk.LabelFrame(frm, text="Правила актуализации", padding=(8, 6))
-        opts.pack(fill=tk.X, pady=(12, 8))
+        opts_card, opts = self._make_titled_card(frm, "Правила актуализации", padding=(8, 6))
+        opts_card.pack(fill=tk.X, pady=(12, 8))
         self.snt_update_transfer_custom_var = tk.BooleanVar(value=bool(self.cfg.get("snt_update_transfer_custom_columns", True)))
         ttk.Checkbutton(opts, text="Переносить все пользовательские колонки", variable=self.snt_update_transfer_custom_var).pack(anchor="w")
         self.snt_update_rosreestr_fields_var = tk.BooleanVar(value=bool(self.cfg.get("snt_update_rosreestr_fields", True)))
@@ -12335,8 +12404,8 @@ class App(tk.Tk):
         ttk.Button(btns, text="Выполнить актуализацию", command=self.run_snt_update, style="Primary.TButton").pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(btns, text="Открыть папку результата", command=self.open_snt_update_output_folder).pack(side=tk.LEFT)
 
-        log_frame = ttk.LabelFrame(frm, text="Лог актуализации СНТ", padding=6)
-        log_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        log_card, log_frame = self._make_titled_card(frm, "Лог актуализации СНТ", padding=6)
+        log_card.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
         self.snt_update_log = tk.Text(log_frame, height=12, wrap="word", font=("Consolas", 10), undo=False)
         scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.snt_update_log.yview)
         self.snt_update_log.configure(yscrollcommand=scroll.set)
@@ -12463,18 +12532,18 @@ class App(tk.Tk):
             var = tk.StringVar(value=str(self.cfg.get(key, "")))
             self.match_vars[key] = var
             entry = ttk.Entry(grid, textvariable=var, width=32)
-            entry.grid(row=row, column=1, sticky="ew", pady=5)
+            entry.grid(row=row, column=1, sticky="nsew" if browse else "ew", pady=5)
             self.bind_editable_widget(entry)
             if browse:
-                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_match(key, browse)).grid(row=row, column=2, padx=6, sticky="w")
+                ttk.Button(grid, text="Выбрать…", command=lambda: self._browse_match(key, browse)).grid(row=row, column=2, padx=6, sticky="nsw", pady=5)
 
         grid.columnconfigure(1, weight=1)
         add_match_row(0, "Новый реестр после парсинга", "match_new_registry_path", browse="file")
         add_match_row(1, "Старые реестры собственников (; несколько файлов)", "match_old_registry_path", browse="file")
         add_match_row(2, "Итоговый файл сопоставления", "match_output_path", browse="save")
 
-        opts = ttk.LabelFrame(frm, text="Правила сопоставления", padding=(8, 6))
-        opts.pack(fill=tk.X, pady=(12, 8))
+        opts_card, opts = self._make_titled_card(frm, "Правила сопоставления", padding=(8, 6))
+        opts_card.pack(fill=tk.X, pady=(12, 8))
 
         self.match_transfer_shares_var = tk.BooleanVar(value=bool(self.cfg.get("match_transfer_shares", True)))
         ttk.Checkbutton(
@@ -12486,14 +12555,14 @@ class App(tk.Tk):
         self.match_allow_contracts_var = tk.BooleanVar(value=bool(self.cfg.get("match_allow_contracts_for_empty_right", True)))
         ttk.Checkbutton(
             opts,
-            text="Если номер права '.', сопоставлять договоры приватизации/дарения/мены по номеру помещения",
+            text="При отсутствии номера права сопоставлять договоры приватизации, дарения и мены по номеру помещения",
             variable=self.match_allow_contracts_var,
         ).pack(anchor="w")
 
         self.match_expand_empty_var = tk.BooleanVar(value=bool(self.cfg.get("match_expand_empty_right_rows", True)))
         ttk.Checkbutton(
             opts,
-            text="Разворачивать строку с '.', если в старом реестре несколько договоров/собственников",
+            text="При отсутствии номера права добавлять отдельные строки для нескольких договоров или собственников",
             variable=self.match_expand_empty_var,
         ).pack(anchor="w")
 
@@ -12507,7 +12576,7 @@ class App(tk.Tk):
         self.match_allow_address_surname_var = tk.BooleanVar(value=bool(self.cfg.get("match_allow_address_surname", False)))
         ttk.Checkbutton(
             opts,
-            text="Разрешать слабое сопоставление по адресу/номеру помещения и фамилии",
+            text="Разрешать нестрогое сопоставление по адресу/номеру помещения и фамилии",
             variable=self.match_allow_address_surname_var,
         ).pack(anchor="w")
 
@@ -12531,9 +12600,9 @@ class App(tk.Tk):
         ttk.Button(btns, text="Открыть папку результата", command=self.open_match_output_folder).pack(side=tk.LEFT)
 
         help_text = (
-            "Логика: ФИО переносится по строгому совпадению номера регистрации права. "
-            "Если в новом реестре номер права '.', можно сопоставлять старые договоры по номеру помещения. "
-            "Спорные случаи пишутся в отдельные листы итогового файла."
+            "Сведения о собственниках переносятся при совпадении номера регистрации права. "
+            "При отсутствии номера права возможно сопоставление договоров по номеру помещения. "
+            "Спорные случаи сохраняются на отдельных листах."
         )
         ttk.Label(frm, text=help_text, foreground="#555555", wraplength=760).pack(anchor="w", pady=(8, 10))
 
@@ -12946,7 +13015,7 @@ class App(tk.Tk):
 
     def _build_parser_action_bar(self, parent, prefix: str, start_title: str, start_command) -> None:
         """Same fixed controls and original callbacks in ОСС, СНТ and ГСК."""
-        bar = ttk.Frame(parent)
+        bar = ttk.Frame(parent, style="Page.TFrame")
         bar.pack(fill=tk.X, pady=(0, 4))
         for suffix, title, command, style in (
             ("start_btn", start_title, start_command, "Primary.TButton"),
@@ -12959,13 +13028,14 @@ class App(tk.Tk):
             setattr(self, prefix + suffix, button)
 
     def _build_parser_log_panel(self, parent, title: str, mode: str):
-        panel = ttk.LabelFrame(parent, text=title, padding=4)
+        panel, panel_content = self._make_titled_card(parent, title, padding=4)
         panel.pack(fill=tk.BOTH, expand=True, pady=(3, 0))
-        toolbar = ttk.Frame(panel)
+        toolbar = ttk.Frame(panel_content)
         toolbar.pack(fill=tk.X, pady=(0, 4))
-        body = ttk.Frame(panel)
+        body = ttk.Frame(panel_content)
         body.pack(fill=tk.BOTH, expand=True)
-        widget = tk.Text(body, height=4, wrap="word", font=("Consolas", 10), undo=False, padx=8, pady=3)
+        widget = tk.Text(body, height=4, wrap="word", font=("Consolas", 10), undo=False,
+                         background="#F8FAFC", foreground="#334155", padx=8, pady=3)
         scroll = ttk.Scrollbar(body, orient=tk.VERTICAL, command=widget.yview)
         widget.configure(yscrollcommand=scroll.set)
         widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -12981,9 +13051,9 @@ class App(tk.Tk):
         widget._expanded_log = False
         self._parser_logs[parent] = widget
 
-        limit_row = ttk.Frame(parent)
+        limit_row = ttk.Frame(parent, style="Page.TFrame")
         limit_text = tk.StringVar(value="")
-        ttk.Label(limit_row, textvariable=limit_text).pack(side=tk.LEFT)
+        ttk.Label(limit_row, textvariable=limit_text, style="Page.TLabel").pack(side=tk.LEFT)
         limit_button = ttk.Button(limit_row, text="Проверить сейчас", command=self._check_limit_now)
         limit_button.pack(side=tk.RIGHT)
         self._limit_rows[mode] = (limit_row, limit_text, limit_button, panel)

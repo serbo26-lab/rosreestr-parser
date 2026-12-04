@@ -81,8 +81,8 @@ class TestCloudTipsBanner(unittest.TestCase):
 
     def test_support_section_follows_updates(self):
         source = SOURCE.read_text(encoding="utf-8")
-        updates = source.index('update_frame = ttk.LabelFrame(frm, text="Обновления и репозиторий"')
-        support = source.index('support_frame = ttk.LabelFrame(frm, text="Поддержать проект"')
+        updates = source.index('update_card, update_frame = self._make_titled_card(frm, "Обновления и репозиторий"')
+        support = source.index('support_card, support_frame = self._make_titled_card(frm, "Поддержать проект"')
         self.assertLess(updates, support)
         self.assertEqual(source.count('self._build_cloudtips_banner(support_frame)'), 1)
 
