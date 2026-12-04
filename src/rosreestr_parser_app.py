@@ -10137,8 +10137,15 @@ class App(tk.Tk):
             style.configure(kind, background=surface, foreground=ink, padding=(0, 3))
             style.map(kind, background=[("active", surface)], foreground=[("disabled", "#8793A3")])
         for orientation in ("Vertical", "Horizontal"):
-            style.configure(f"{orientation}.TScrollbar", background="#D0DAE6",
-                            troughcolor="#F1F5F9", bordercolor="#F1F5F9", arrowsize=12)
+            scrollbar_style = f"{orientation}.TScrollbar"
+            style.configure(scrollbar_style, background=accent, troughcolor="#F1F5F9",
+                            bordercolor="#F1F5F9", lightcolor=accent, darkcolor=accent,
+                            arrowcolor=surface, arrowsize=12, gripcount=0)
+            scrollbar_colors = [("disabled", "#CBD5E1"), ("pressed", "#1E40AF"),
+                                ("active", "#1D4ED8")]
+            style.map(scrollbar_style, background=scrollbar_colors,
+                      lightcolor=scrollbar_colors, darkcolor=scrollbar_colors,
+                      arrowcolor=[("disabled", "#64748B"), ("!disabled", surface)])
         style.configure("Sidebar.TFrame", background=surface)
         style.configure("Sidebar.TLabel", background=surface, foreground=muted,
                         font=("Segoe UI", 9, "bold"))
