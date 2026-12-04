@@ -53,7 +53,7 @@ jobs:
         run: |
           python scripts/check_test_fixtures.py
           if ($LASTEXITCODE -ne 0) { throw "Real-data fixture found" }
-      - name: Regression tests for cadastral queue, updates and CloudTips
+      - name: Regression tests
         shell: pwsh
         run: |
           .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
