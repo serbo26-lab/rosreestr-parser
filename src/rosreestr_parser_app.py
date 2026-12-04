@@ -338,6 +338,7 @@ class RightInfo:
     api_share: str | None = None  # None: обычный режим; '.': неизвестно
     share_source: str = ""
     api_ownership_form: str | None = None
+    api_part_text: str | None = None  # raw non-numeric API part; None for unsupported types
 
 
 class RateLimitError(RuntimeError):
@@ -2744,7 +2745,8 @@ API_SHARE_MARKER = "Источник: Росреестр API (part)"
 API_TYPE_SHARE_MARKER = "Источник: вид права Росреестра API"
 API_UNKNOWN_SHARE_MARKER = "Источник: Росреестр API; доля не установлена"
 API_OLD_SHARE_MARKER = "Источник: старый реестр (API не подтвердило долю)"
-API_SHARE_ORIGINS = (API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER)
+API_CALCULATED_SHARE_MARKER = "Источник: расчётный остаток; не подтверждён Росреестром API"
+API_SHARE_ORIGINS = (API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER, API_CALCULATED_SHARE_MARKER)
 QUIET_OBJECT_TYPES = {
     "002001001000": "Земельный участок",
     "002001002000": "Здание",
@@ -2874,7 +2876,8 @@ def quiet_api_right(record: Any) -> RightInfo | None:
     if kind == "Собственность" and valid and fraction != 1:
         source = "api-conflict"
     return RightInfo(kind, clean_reg_number(number), quiet_api_date(record.get("rightRegDate")),
-                     api_share=share, share_source=source, api_ownership_form=form)
+                     api_share=share, share_source=source, api_ownership_form=form,
+                     api_part_text=(part if isinstance(part, str) else "" if part is None else None) if source == "unknown" else None)
 
 
 def quiet_unnumbered_address_matches(house: str, address: str, *, strict_street: bool, strict_house: bool, land: bool = False) -> bool:
@@ -3271,6 +3274,55 @@ def quiet_share_warning(rows: list[RightInfo]) -> str:
     return ""
 
 
+def quiet_oss_share_rows(rights: list[RightInfo]) -> tuple[list[RightInfo], str]:
+    """Prepare OSS output without presenting arithmetic as a registered fraction."""
+    from fractions import Fraction
+
+    rows = list(rights)
+    if not rows:
+        return [RightInfo(".", ".", "", api_share=".", share_source="unknown")], "Отсутствуют сведения о зарегистрированных правах."
+
+    # The joint flag in the export represents the whole object, not joint
+    # ownership of a fractional share. Keep the registered right type intact.
+    if not all(normalize_text(r.right_type) == "общая долевая собственность" for r in rows):
+        return rows, quiet_share_warning(rows)
+    unknown = [r for r in rows if r.share_source == "unknown"]
+    known = [r for r in rows if r.share_source != "unknown"]
+    fractions = [parse_fraction_share(r.api_share) for r in known]
+    if not known or len(unknown) > 1 or any(r.share_source != "api" for r in known):
+        return rows, quiet_share_warning(rows)
+    if any(f is None or not 0 < f <= 1 for f in fractions):
+        return rows, quiet_share_warning(rows)
+    remaining = Fraction(1, 1) - sum(fractions, Fraction(0, 1))
+    if remaining <= 0:
+        return rows, quiet_share_warning(rows)
+
+    calculated = f"{remaining.numerator}/{remaining.denominator}"
+    if unknown:
+        original = unknown[0]
+        # Only missing values and recognized textual ownership descriptions
+        # qualify. Malformed numeric values and unfamiliar formats stay unknown.
+        if original.api_part_text is None or normalize_text(original.api_part_text) not in {
+            "", ".", "общая долевая собственность", "долевая собственность",
+            "в совместной собственности", "в общей совместной собственности",
+            "в праве совместной собственности", "в праве общей совместной собственности",
+            "общая совместная собственность", "совместная собственность",
+        }:
+            return rows, quiet_share_warning(rows)
+        replacement = copy(original)
+        replacement.api_share = calculated
+        replacement.share_source = "calculated"
+        rows[rows.index(original)] = replacement
+        note = "Размер зарегистрированной доли не указан числом; записан расчётный остаток. Требуется проверка."
+        if "совмест" in normalize_text(original.api_part_text):
+            note = "API указывает совместную собственность на долю; размер доли рассчитан как остаток. Требуется проверка."
+        return rows, note
+
+    rows.append(RightInfo("Общая долевая собственность (договор/незарегистрированная доля)", ".", "",
+                          api_share=calculated, share_source="calculated"))
+    return rows, "Сведения о праве на оставшуюся долю не получены; добавлена строка с расчётным остатком. Требуется проверка."
+
+
 def api_share_origin(ws, row_idx: int, share_col: int | None) -> str:
     if not share_col:
         return ""
@@ -3285,9 +3337,10 @@ def api_verified_share_cell(ws, row_idx: int, share_col: int | None) -> bool:
 
 def record_transferred_api_share(cell) -> None:
     """An old share filling an unknown API share must not become a verified API share."""
-    if cell.comment and cell.comment.text.startswith((API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER)):
+    if cell.comment and cell.comment.text.startswith((API_UNKNOWN_SHARE_MARKER, API_CALCULATED_SHARE_MARKER)):
         from openpyxl.comments import Comment
-        cell.comment = Comment(API_OLD_SHARE_MARKER, "RosreestrParser")
+        previous = cell.comment.text
+        cell.comment = Comment(API_OLD_SHARE_MARKER + "\n" + previous, "RosreestrParser")
 
 
 def copy_api_share_origin(ws, src_row: int, dst_row: int, share_col: int | None) -> None:
@@ -3307,7 +3360,8 @@ def quiet_group_needs_review(group: list[tuple[str, str, bool]], old_records: li
     if any(joint for _marker, _share, joint in group):
         return True
     fractions = [parse_fraction_share(share) for _marker, share, _joint in group]
-    return any(f is None for f in fractions) or len(set(fractions)) != 1
+    return (any(marker == API_CALCULATED_SHARE_MARKER for marker, _share, _joint in group)
+            or any(f is None for f in fractions) or len(set(fractions)) != 1)
 
 
 def share_for_right(right: RightInfo, all_rights: list[RightInfo]) -> tuple[str, str]:
@@ -3744,6 +3798,13 @@ def append_share_sum_warnings(ws, header_row: int, cols: dict[str, int | None], 
             continue
         api_group = any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items)
         if api_group:
+            calculated_rows = [r for r, _f, _raw, _j in items
+                               if api_share_origin(ws, r, share_col) == API_CALCULATED_SHARE_MARKER]
+            if calculated_rows:
+                reason = "Расчётный остаток не подтверждён Росреестром API; требуется проверка."
+                ambiguous.append([", ".join(map(str, calculated_rows)), flat, "", "", reason, ""])
+                highlight_reconcile_rows(ws, calculated_rows, share_col=share_col, reason=reason)
+                warning_count += 1
             joint_flags = [joint for _r, _f, _raw, joint in items]
             if any(joint_flags) and not all(joint_flags):
                 reason = "Смешанная совместная и долевая собственность по API; требуется ручная проверка."
@@ -4615,6 +4676,10 @@ def build_reconcile_validation_rows(ws, header_row: int, cols: dict[str, int | N
             if any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items):
                 joint_flags = [j for _r, _f, _raw, j in items]
                 row_text = ", ".join(str(r) for r, _f, _raw, _j in items)
+                calculated_rows = [r for r, _f, _raw, _j in items
+                                   if api_share_origin(ws, r, share_col) == API_CALCULATED_SHARE_MARKER]
+                if calculated_rows:
+                    add("Предупреждение", ", ".join(map(str, calculated_rows)), "Доля", "Расчётный остаток не подтверждён Росреестром API; требуется проверка.")
                 if any(joint_flags) and not all(joint_flags):
                     add("Предупреждение", row_text, "Доля", "Смешанная совместная и долевая собственность по API; требуется проверка.")
                     continue
@@ -4983,6 +5048,16 @@ def reconcile_registries(
                 continue
 
         if not chosen:
+            continue
+
+        # A calculated residual is one aggregate, not a confirmed share for
+        # each old owner. Do not copy it to multiple rows by position.
+        if len(chosen) > 1 and api_share_origin(ws, row_idx, cols.get("share")) == API_CALCULATED_SHARE_MARKER:
+            reason = "Расчётный остаток относится к нескольким старым записям; требуется ручная проверка."
+            stats["ambiguous"] += 1
+            ambiguous.append([row_idx, flat, reg_raw, "", reason, "; ".join(r.fio_original for r in chosen)])
+            highlight_reconcile_rows(ws, [row_idx], share_col=cols.get("share"), reason=reason)
+            match_log.append([row_idx, flat, reg_raw, "не перенесено", "расчётный остаток", "", "", reason])
             continue
 
         if len(chosen) > 1 and should_expand:
@@ -6274,8 +6349,13 @@ class ExcelOutput:
             frac = parse_fraction_share(share)
             if share and share != "." and frac is None:
                 self.append_validation("Ошибка", "Данные", row_idx, "Доля", f"Некорректный формат доли: {share}")
-            if api_share_origin(self.ws, row_idx, get_col_by_header(self.ws, 1, ["доля"])) and frac is None:
-                self.append_validation("Предупреждение", "Данные", row_idx, "Доля", "Доля не подтверждена API; требуется проверка.")
+            origin = api_share_origin(self.ws, row_idx, get_col_by_header(self.ws, 1, ["доля"]))
+            if origin == API_CALCULATED_SHARE_MARKER:
+                self.append_validation("Предупреждение", "Данные", row_idx, "Доля", "Расчётный остаток не подтверждён Росреестром API; требуется проверка.")
+            elif origin and frac is None:
+                message = ("Отсутствуют сведения о зарегистрированных правах." if not reg or reg == "."
+                           else "Не удалось подтвердить размер зарегистрированной доли; требуется проверка.")
+                self.append_validation("Предупреждение", "Данные", row_idx, "Доля", message)
             if flat and flat != ".":
                 flat_groups.setdefault(flat.upper(), []).append((row_idx, frac, share))
                 if joint == "да":
@@ -6369,7 +6449,12 @@ class ExcelOutput:
             share_col = get_col_by_header(self.ws, 1, ["доля"])
             if share_col:
                 source = values["_api_share_source"]
-                marker = API_SHARE_MARKER if source in {"api", "api-conflict"} else API_TYPE_SHARE_MARKER if source in {"type", "joint-conflict"} else API_UNKNOWN_SHARE_MARKER
+                marker = (API_SHARE_MARKER if source in {"api", "api-conflict"} else
+                          API_TYPE_SHARE_MARKER if source in {"type", "joint-conflict"} else
+                          API_CALCULATED_SHARE_MARKER if source == "calculated" else API_UNKNOWN_SHARE_MARKER)
+                raw_part = values.get("_api_part_text")
+                if raw_part is not None:
+                    marker += "\nИсходное значение part: " + (raw_part.strip() or "(пусто)")
                 self.ws.cell(row_idx, share_col).comment = Comment(marker, "RosreestrParser")
                 if values.get("_api_share_warning"):
                     highlight_reconcile_rows(self.ws, [row_idx], share_col=share_col, reason=str(values["_api_share_warning"]))
@@ -9520,34 +9605,35 @@ class ParserWorker(threading.Thread):
 
     def write_object_rows(self, info: ObjectInfo) -> None:
         assert self.excel is not None
-        lone_dolevaya_placeholder = False
-        if not info.rights:
-            # Объект есть, прав нет: создаём строку с долей 1/1.
-            # По ТЗ: номер регистрации = '.', дата регистрации пустая, признак совместной пустой, ФИО точками.
-            rows = [RightInfo(right_type=".", reg_number=".", reg_date="", api_share="." if info.from_quiet_api else None, share_source="unknown" if info.from_quiet_api else "")]
+        if info.from_quiet_api:
+            rows, api_warning = quiet_oss_share_rows(info.rights)
         else:
-            rows = list(info.rights)
-            # Важный случай старой приватизации:
-            # в Росреестре "общая долевая собственность", но найден только один номер права.
-            # Это не считаем 1/1: создаём дополнительную строку с точкой под незарегистрированную долю/договор.
-            if len(rows) == 1 and "общ" in normalize_text(rows[0].right_type) and "долев" in normalize_text(rows[0].right_type) and (not info.from_quiet_api or parse_fraction_share(rows[0].api_share) != 1):
-                rows.append(RightInfo(right_type="Общая долевая собственность (договор/незарегистрированная доля)", reg_number=".", reg_date="", api_share="." if info.from_quiet_api else None, share_source="unknown" if info.from_quiet_api else ""))
-                lone_dolevaya_placeholder = True
-                try:
-                    self.excel.append_disputed(
-                        "",
-                        info.flat_no or ".",
-                        info.cadastral_number or ".",
-                        info.address or ".",
-                        "Создана строка с точкой",
-                        "Общая долевая собственность, но в Росреестре только один номер права; добавлена строка под старый договор/незарегистрированную долю",
-                        info.cadastral_number or "",
-                    )
-                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
-                except Exception:
-                    pass
+            if not info.rights:
+                # Объект есть, прав нет: создаём строку с долей 1/1.
+                # По ТЗ: номер регистрации = '.', дата регистрации пустая, признак совместной пустой, ФИО точками.
+                rows = [RightInfo(right_type=".", reg_number=".", reg_date="", api_share=None, share_source="")]
+            else:
+                rows = list(info.rights)
+                # Важный случай старой приватизации:
+                # в Росреестре "общая долевая собственность", но найден только один номер права.
+                # Это не считаем 1/1: создаём дополнительную строку с точкой под незарегистрированную долю/договор.
+                if len(rows) == 1 and "общ" in normalize_text(rows[0].right_type) and "долев" in normalize_text(rows[0].right_type):
+                    rows.append(RightInfo(right_type="Общая долевая собственность (договор/незарегистрированная доля)", reg_number=".", reg_date="", api_share=None, share_source=""))
+                    try:
+                        self.excel.append_disputed(
+                            "",
+                            info.flat_no or ".",
+                            info.cadastral_number or ".",
+                            info.address or ".",
+                            "Создана строка с точкой",
+                            "Общая долевая собственность, но в Росреестре только один номер права; добавлена строка под старый договор/незарегистрированную долю",
+                            info.cadastral_number or "",
+                        )
+                        self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                    except Exception:
+                        pass
 
-        api_warning = quiet_share_warning(rows) if info.from_quiet_api else ""
+            api_warning = ""
         if api_warning:
             self.excel.append_disputed("", info.flat_no, info.cadastral_number, info.address, "Требуется ручная проверка", api_warning, info.cadastral_number)
             self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
@@ -9578,6 +9664,7 @@ class ParserWorker(threading.Thread):
             if info.from_quiet_api:
                 data["_api_share_source"] = right.share_source or "unknown"
                 data["_api_share_warning"] = api_warning
+                data["_api_part_text"] = right.api_part_text
             self.excel.append_data(data)
         if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", info.cadastral_number or ""):
             try:

@@ -266,15 +266,86 @@ class TestQuietExcel(unittest.TestCase):
             self.assertTrue(data["E2"].fill.fgColor.rgb.endswith("FFF2CC"))
             result.close()
 
-    def test_single_partial_share_keeps_unknown_placeholder(self):
+    def test_single_partial_share_keeps_calculated_placeholder(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write(Path(tmp), [right("1/3")])
             wb = load_workbook(path)
             ws = wb["Данные"]
-            self.assertEqual([ws["E2"].value, ws["E3"].value], ["1/3", "."])
+            self.assertEqual([ws["E2"].value, ws["E3"].value], ["1/3", "2/3"])
+            self.assertEqual(ws["G3"].value, ".")
             self.assertTrue(ws["E2"].fill.fgColor.rgb.endswith("FFF2CC"))
-            self.assertTrue(ws["E3"].comment.text.startswith(app.API_UNKNOWN_SHARE_MARKER))
+            self.assertTrue(ws["E3"].comment.text.startswith(app.API_CALCULATED_SHARE_MARKER))
+            self.assertFalse(app.api_verified_share_cell(ws, 3, 5))
             wb.close()
+
+    def test_textual_registered_share_preserves_right_and_calculates_only_residual(self):
+        for part in ("в совместной собственности", "в праве общей совместной собственности",
+                     "Общая долевая  собственность ", None, ""):
+            with self.subTest(part=part), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                path = self.write(folder, [right("1/7"), right(part, R2), right("2/7", R1 + "-3")])
+                wb = load_workbook(path)
+                ws = wb["Данные"]
+                self.assertEqual([ws[f"E{i}"].value for i in range(2, 5)], ["1/7", "4/7", "2/7"])
+                self.assertEqual(ws["G3"].value, R2)
+                self.assertNotEqual(ws["D3"].value, "да")
+                self.assertTrue(ws["E3"].comment.text.startswith(app.API_CALCULATED_SHARE_MARKER))
+                self.assertIn("Исходное значение part:", ws["E3"].comment.text)
+                if part:
+                    self.assertIn(part.strip(), ws["E3"].comment.text)
+                self.assertFalse(app.api_verified_share_cell(ws, 3, 5))
+                self.assertTrue(app.api_verified_share_cell(ws, 2, 5))
+                self.assertEqual(ws.max_row, 4)
+                wb.close()
+
+    def test_incomplete_registered_set_has_separate_residual_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(Path(tmp), [right("1/6"), right("1/2", R2)])
+            wb = load_workbook(path)
+            ws = wb["Данные"]
+            self.assertEqual([ws[f"E{i}"].value for i in range(2, 5)], ["1/6", "1/2", "1/3"])
+            self.assertEqual(ws["G4"].value, ".")
+            self.assertIn(ws["H4"].value, (None, ""))
+            self.assertTrue(ws["E4"].comment.text.startswith(app.API_CALCULATED_SHARE_MARKER))
+            wb.close()
+
+    def test_calculated_share_refuses_ambiguous_or_invalid_input(self):
+        for rights in (
+            [right("1/5"), right(None, R2), right(None, R1 + "-3")],
+            [right("1/1"), right(None, R2)],
+            [right("3/4"), right("1/2", R2)],
+            [right("1/5"), right("2/0", R2)],
+            [right("1/5"), right("unrecognized", R2)],
+            [right(None)],
+            [right("1/5"), right(None, R2, kind="Общая совместная собственность")],
+        ):
+            with self.subTest(rights=rights):
+                info = parse(card(rights=rights))
+                rows, warning = app.quiet_oss_share_rows(info.rights)
+                self.assertEqual(len(rows), len(info.rights))
+                self.assertEqual([r.api_share for r in rows], [r.api_share for r in info.rights])
+                self.assertTrue(warning)
+                self.assertFalse(any(r.share_source == "calculated" for r in rows))
+
+    def test_calculated_share_survives_matching_and_remains_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            new_path = self.write(folder, [right("1/5"), right("в совместной собственности", R2)])
+            old = Workbook()
+            old.active.append(["Номер помещения", "ФИО", "Сведения о праве", "Доля"])
+            old.active.append(["8", "Примеров Тест Тестович", "Собственность № " + R1, "1/2"])
+            old_path = folder / "synthetic_old.xlsx"
+            old.save(old_path)
+            out = folder / "synthetic_matched.xlsx"
+            app.reconcile_registries(new_path, old_path, out)
+            result = load_workbook(out)
+            data = result["Данные"]
+            self.assertEqual([data["E2"].value, data["E3"].value], ["1/5", "4/5"])
+            self.assertTrue(data["E3"].comment.text.startswith(app.API_CALCULATED_SHARE_MARKER))
+            self.assertIn("в совместной собственности", data["E3"].comment.text)
+            self.assertFalse(app.api_verified_share_cell(data, 3, 5))
+            self.assertTrue(any("Расчётный остаток" in str(cell.value) for row in result["Проверка"] for cell in row))
+            result.close()
 
     def test_no_rights_is_unknown_not_confirmed_one(self):
         with tempfile.TemporaryDirectory() as tmp:
