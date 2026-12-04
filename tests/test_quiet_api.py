@@ -337,15 +337,19 @@ class TestQuietExcel(unittest.TestCase):
             old_path = folder / "synthetic_old.xlsx"
             old.save(old_path)
             out = folder / "synthetic_matched.xlsx"
-            app.reconcile_registries(new_path, old_path, out)
+            stats = app.reconcile_registries(new_path, old_path, out)
             result = load_workbook(out)
             data = result["Данные"]
             self.assertEqual([data["E2"].value, data["E3"].value], ["1/5", "4/5"])
             self.assertTrue(data["E3"].comment.text.startswith(app.API_CALCULATED_SHARE_MARKER))
             self.assertIn("в совместной собственности", data["E3"].comment.text)
             self.assertFalse(app.api_verified_share_cell(data, 3, 5))
-            self.assertTrue(any("Расчётный остаток" in str(cell.value) for row in result["Проверка"] for cell in row))
             result.close()
+            log_wb = load_workbook(stats["log_output"])
+            try:
+                self.assertTrue(any("Расчётный остаток" in str(cell.value) for row in log_wb["Проверка"] for cell in row))
+            finally:
+                log_wb.close()
 
     def test_no_rights_is_unknown_not_confirmed_one(self):
         with tempfile.TemporaryDirectory() as tmp:
