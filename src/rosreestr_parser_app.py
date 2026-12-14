@@ -558,8 +558,65 @@ def compact_text(s: Any) -> str:
     return re.sub(r"[^0-9a-zа-я]+", "", normalize_text(s))
 
 
+def normalize_compound_unit(value: Any) -> str:
+    """A list/range is one premises label, never several premises."""
+    text = re.sub(r"\s+", "", str(value or "")).replace("–", "-").replace("—", "-")
+    if not re.fullmatch(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*", text):
+        return ""
+    if "-" not in text and "," not in text:
+        return ""
+    for part in text.split(","):
+        if "-" in part:
+            first, last = map(int, part.split("-"))
+            if first >= last:
+                return ""
+    return text
+
+
+def extract_compound_unit(address: str) -> str:
+    # Only an explicit apartment/premises marker can introduce a compound label.
+    match = re.search(
+        r"(?<![а-яa-z])(?:квартира|кв\.?|помещение|пом\.?)[\s.№:]*"
+        r"(\d+(?:\s*[-–—]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–—]\s*\d+)?)*)"
+        r"(?![\dа-яa-z/\\-]|\s*[-–—,]\s*\d)",
+        normalize_text(address), re.I,
+    )
+    return normalize_compound_unit(match.group(1)) if match else ""
+
+
+def compound_unit_contains(label: str, expected: str) -> bool:
+    label = normalize_compound_unit(label)
+    expected = str(expected or "").strip()
+    if not label:
+        return False
+    if label == normalize_compound_unit(expected):
+        return True
+    if not re.fullmatch(r"\d+", expected):
+        return False
+    number = int(expected)
+    for part in label.split(","):
+        bounds = list(map(int, part.split("-")))
+        if bounds[0] <= number <= bounds[-1]:
+            return True
+    return False
+
+
+def compound_house_matches(house: str, address: str, *, strict_street: bool) -> bool:
+    """Compound discovery always requires a confirmed house number and locality."""
+    q_house, r_house = extract_house_no(house), extract_house_no(address)
+    return bool(q_house and q_house == r_house and settlement_matches(house, address)
+                and house_address_matches(house, address, strict_street=strict_street, strict_house=True))
+
+
+def house_for_numbered_query(search_address: str, flat: str) -> str:
+    prefix = re.sub(r"[\s,№]+" + re.escape(str(flat or "")) + r"\s*$", "", search_address)
+    return house_address_from_prefix(prefix)
+
 def extract_flat_no(address: str) -> str:
     """Извлекает номер квартиры/помещения: кв 1, квартира №1, пом. 1, помещение 1, №1."""
+    compound = extract_compound_unit(address)
+    if compound:
+        return compound
     t = normalize_text(address)
     pattern_value = r"([0-9]+[а-яa-z0-9/-]*|[а-яa-z][0-9]+[а-яa-z0-9/-]*)"
     m = re.search(rf"(?:кв\.?|квартира|пом\.?|помещение)[\s\.№:-]*{pattern_value}\b", t, re.I)
@@ -1482,6 +1539,9 @@ def clean_unit_number(value: Any) -> str:
     # Номер должен содержать цифру. Это защищает от случайных слов из файлов.
     if not re.search(r"\d", s):
         return ""
+    compound = normalize_compound_unit(s)
+    if compound:
+        return compound
     # Разрешаем типичные форматы: 1, 3А, 12/1, 2-Н, 15Б.
     if not re.fullmatch(r"[0-9A-Za-zА-Яа-яЁё/_\\-]+", s):
         return ""
@@ -2993,7 +3053,13 @@ def quiet_api_card(payload: Any, candidate: dict[str, Any], flat: str,
     address = address_data.get("readableAddress") if isinstance(address_data, dict) else None
     if not object_type or not isinstance(address, str) or not address.strip():
         raise QuietApiError("API карточки: отсутствует тип объекта или читаемый адрес.")
-    if house_only:
+    if candidate.get("compound_unit"):
+        if candidate.get("api_type") != "FLAT" or str(obj.get("objType")) not in {"002001003000", "002001009000"}:
+            raise QuietApiError("API составного помещения: тип объекта не подтверждён.")
+        if extract_compound_unit(address) != flat or not compound_house_matches(
+                search_address, address, strict_street=strict_street):
+            raise QuietApiError("API составного помещения: адрес или составной номер не подтверждён.")
+    elif house_only:
         kinds = {"PARCEL": {"002001001000"}, "OKS": {"002001002000", "002001004000", "002001005000"},
                  "FLAT": {"002001003000", "002001009000"}}
         expected = kinds.get(candidate.get("api_type"))
@@ -3666,7 +3732,10 @@ def should_skip_old_share_override(ws, header_row: int, cols: dict[str, int | No
     share_col = cols.get("share")
     flat_col = cols.get("flat")
     reg_col = cols.get("reg")
-    if not share_col or not flat_col or not reg_col or not flat:
+    if not flat:
+        # Without a number there is no safe legacy flat-level share transaction.
+        return True
+    if not share_col or not flat_col or not reg_col:
         return False
 
     old_frac = parse_fraction_share(old_share)
@@ -3730,14 +3799,53 @@ def dedupe_old_records(records: list[OldRegistryRecord]) -> list[OldRegistryReco
     return result
 
 
+def meaningful_person_value(value: Any) -> bool:
+    return bool(re.search(r"[^\W_]", str(value or ""), re.UNICODE))
+
+
+def reconcile_person_text(rec: OldRegistryRecord) -> str:
+    if not meaningful_person_value(rec.last_name):
+        return ""
+    return " ".join(str(value).strip() for value in (rec.last_name, rec.first_name, rec.patronymic)
+                    if meaningful_person_value(value))
+
+
+def registry_validation_key(flat: Any, cadastral: Any) -> str:
+    unit = clean_unit_number(flat)
+    if unit:
+        return unit.upper()
+    cad = str(cadastral or "").strip()
+    return f"КН {cad}" if re.fullmatch(r"\d{2}:\d{2}:\d{3,}:\d+", cad) else ""
+
+
+def shift_reconcile_log_rows(entries: list[list[Any]], *, after: int = 0, shift: int = 0,
+                             deleted: tuple[int, ...] = ()) -> None:
+    """Keep row references in result-sheet coordinates after structural edits."""
+    for entry in entries:
+        if not entry:
+            continue
+        value = entry[0]
+        if isinstance(value, int):
+            numbers = [value]
+        elif isinstance(value, str) and re.fullmatch(r"\d+(?:,\s*\d+)*", value):
+            numbers = [int(x) for x in value.split(",")]
+        else:
+            continue
+        mapped = []
+        for number in numbers:
+            if number in deleted:
+                mapped.append(f"удалена (до удаления: {number})")
+            else:
+                mapped.append(number + (shift if number > after else 0)
+                              - sum(row < number for row in deleted))
+        entry[0] = mapped[0] if isinstance(value, int) else ", ".join(map(str, mapped))
+
 def is_empty_person_cells(ws, row_idx: int, cols: dict[str, int | None]) -> bool:
     vals = []
     for key in ["last", "first", "patr"]:
         col = cols.get(key)
-        vals.append(str(ws.cell(row_idx, col).value if col else "").strip())
-    # Если фамилия/имя/отчество точками или пустые — строка считается незаполненной.
-    normalized = [v for v in vals if v and v != "."]
-    return not normalized
+        vals.append(ws.cell(row_idx, col).value if col else "")
+    return not any(meaningful_person_value(value) for value in vals)
 
 
 def highlight_reconcile_rows(ws, rows: list[int], *, share_col: int | None = None, reason: str = "") -> None:
@@ -3782,8 +3890,9 @@ def append_share_sum_warnings(ws, header_row: int, cols: dict[str, int | None], 
         return 0
     from fractions import Fraction
     groups: dict[str, list[tuple[int, Fraction | None, str, bool]]] = {}
+    cad_col = cols.get("cad")
     for r in range(header_row + 1, ws.max_row + 1):
-        flat = clean_unit_number(ws.cell(r, flat_col).value)
+        flat = registry_validation_key(ws.cell(r, flat_col).value, ws.cell(r, cad_col).value if cad_col else "")
         if not flat:
             continue
         raw_share = str(ws.cell(r, share_col).value or "").strip()
@@ -4641,9 +4750,12 @@ def remove_redundant_placeholder_rows(ws, header_row: int, cols: dict[str, int |
     except Exception:
         return 0
 
-    for r in sorted(set(rows_to_delete), reverse=True):
+    deleted = tuple(sorted(set(rows_to_delete)))
+    for r in reversed(deleted):
         ws.delete_rows(r, 1)
-    return len(set(rows_to_delete))
+    shift_reconcile_log_rows(match_log, deleted=deleted)
+    shift_reconcile_log_rows(ambiguous, deleted=deleted)
+    return len(deleted)
 
 
 def build_reconcile_validation_rows(ws, header_row: int, cols: dict[str, int | None]) -> list[list[Any]]:
@@ -4661,8 +4773,14 @@ def build_reconcile_validation_rows(ws, header_row: int, cols: dict[str, int | N
     if flat_col and share_col:
         from fractions import Fraction
         groups: dict[str, list[tuple[int, Any, str, bool]]] = {}
+        cad_col = cols.get("cad")
         for r in range(header_row + 1, ws.max_row + 1):
-            flat = clean_unit_number(ws.cell(r, flat_col).value)
+            raw_flat = ws.cell(r, flat_col).value
+            cad = ws.cell(r, cad_col).value if cad_col else ""
+            if not clean_unit_number(raw_flat):
+                add("Предупреждение", r, "Номер помещения",
+                    f"Номер помещения отсутствует; КН {cad or '.'}. Не подставлен вымышленный номер; проверьте требования импорта.")
+            flat = registry_validation_key(raw_flat, cad)
             if not flat:
                 continue
             raw_share = str(ws.cell(r, share_col).value or "").strip()
@@ -4888,7 +5006,7 @@ def reconcile_registries(
             highlight_reconcile_rows(ws, [row_idx], share_col=cols.get("share"), reason=reason)
             match_log.append([
                 row_idx, flat, reg_raw, "найдено", "адрес + фамилия (низкая уверенность, подсвечено)",
-                rec.fio_original, "", f"{rec.source_file} / {rec.sheet} / строка {rec.row}; адрес: {rec.old_address}",
+                reconcile_person_text(rec), "", f"{rec.source_file} / {rec.sheet} / строка {rec.row}; адрес: {rec.old_address}",
             ])
             return True
 
@@ -5065,6 +5183,8 @@ def reconcile_registries(
             base_values = [ws.cell(row_idx, c).value for c in range(1, ws.max_column + 1)]
             for extra_i in range(len(chosen) - 1):
                 ws.insert_rows(row_idx + 1)
+                shift_reconcile_log_rows(match_log, after=row_idx, shift=1)
+                shift_reconcile_log_rows(ambiguous, after=row_idx, shift=1)
                 copy_row_style(ws, row_idx, row_idx + 1)
                 for c, v in enumerate(base_values, start=1):
                     ws.cell(row_idx + 1, c).value = v
@@ -5124,9 +5244,11 @@ def reconcile_registries(
             else:
                 stats["matched_by_reg"] += 1
             log_idx = len(match_log)
+            person_text = reconcile_person_text(rec)
+            person_note = "" if person_text else "; фамилия/наименование отсутствует в старом реестре"
             match_log.append([
                 target_row, flat, reg_raw, "найдено", match_type,
-                rec.fio_original, rec.share, f"{rec.source_file} / {rec.sheet} / строка {rec.row}{share_note}",
+                person_text, rec.share, f"{rec.source_file} / {rec.sheet} / строка {rec.row}{share_note}{person_note}",
             ])
             if share_staged:
                 pending_share_overrides.append((ws.cell(target_row, cols["share"]), rec.share, flat, log_idx))
@@ -5142,6 +5264,15 @@ def reconcile_registries(
     stats["ambiguous"] += share_warning_count
 
     validation_rows = build_reconcile_validation_rows(ws, header_row, cols)
+    matched_entries = [entry for entry in match_log if entry[3] == "найдено"]
+    stats["matched_fio"] = sum(meaningful_person_value(entry[5]) for entry in matched_entries)
+    stats["matched_without_fio"] = len(matched_entries) - stats["matched_fio"]
+    last_col = cols.get("last")
+    stats["filled_fio_rows"] = sum(
+        bool(last_col) and meaningful_person_value(ws.cell(r, last_col).value)
+        for r in range(header_row + 1, ws.max_row + 1)
+    )
+    stats["unfilled_fio_rows"] = max(0, ws.max_row - header_row - stats["filled_fio_rows"])
 
     append_sheet_rows(
         wb,
@@ -5179,6 +5310,10 @@ def reconcile_registries(
             ["Совпадений по номеру регистрации", stats["matched_by_reg"]],
             ["Совпадений по договору при пустом праве", stats["matched_by_contract"]],
             ["Совпадений по адресу и фамилии", stats["matched_by_address_surname"]],
+            ["ФИО/наименование фактически перенесено", stats["matched_fio"]],
+            ["Совпадений без ФИО/наименования в старом реестре", stats["matched_without_fio"]],
+            ["Итоговых строк с заполненным собственником", stats["filled_fio_rows"]],
+            ["Итоговых строк без заполненного собственника", stats["unfilled_fio_rows"]],
             ["Добавлено строк при разворачивании", stats["expanded_rows"]],
             ["Неоднозначных случаев", stats["ambiguous"]],
             ["Замечаний проверки", len(validation_rows)],
@@ -6333,8 +6468,9 @@ class ExcelOutput:
 
             if not cad or cad == ".":
                 self.append_validation("Ошибка", "Данные", row_idx, "Кадастровый номер", "Пустой кадастровый номер")
-            if not flat or flat == ".":
-                self.append_validation("Предупреждение", "Данные", row_idx, "Номер помещения", "Пустой номер помещения")
+            if not clean_unit_number(flat):
+                self.append_validation("Предупреждение", "Данные", row_idx, "Номер помещения",
+                                       f"Номер помещения отсутствует; КН {cad or '.'}. Не подставлен вымышленный номер; проверьте требования импорта.")
             if not area or area == ".":
                 self.append_validation("Предупреждение", "Данные", row_idx, "Площадь", "Пустая площадь")
             elif self.export_format == "burmistr" and burmistr_area_number(area) is None:
@@ -6356,10 +6492,11 @@ class ExcelOutput:
                 message = ("Отсутствуют сведения о зарегистрированных правах." if not reg or reg == "."
                            else "Не удалось подтвердить размер зарегистрированной доли; требуется проверка.")
                 self.append_validation("Предупреждение", "Данные", row_idx, "Доля", message)
-            if flat and flat != ".":
-                flat_groups.setdefault(flat.upper(), []).append((row_idx, frac, share))
+            object_key = registry_validation_key(flat, cad)
+            if object_key:
+                flat_groups.setdefault(object_key, []).append((row_idx, frac, share))
                 if joint == "да":
-                    joint_flat_rows[flat.upper()] = joint_flat_rows.get(flat.upper(), 0) + 1
+                    joint_flat_rows[object_key] = joint_flat_rows.get(object_key, 0) + 1
 
             if cad and cad != "." and reg:
                 # Одинаковый КН + номер регистрации может законно повторяться для нескольких собственников/долей.
@@ -7190,6 +7327,10 @@ class ParserWorker(threading.Thread):
             if self.parser_mode() in {"oss", "cad_queue"}:
                 summary["Формат выгрузки ОСС"] = OSS_EXPORT_FORMAT_LABELS.get(str(self.cfg.get("oss_export_format") or "burmistr"), str(self.cfg.get("oss_export_format") or "burmistr"))
             summary.update(self.metrics)
+            summary["Не найдено номеров (без погашенных)"] = self.metrics.get("Не найдено", 0)
+            summary["Технических ошибок обработки"] = self.metrics.get("Ошибок", 0)
+            summary["Номеров со спорным выбором КН"] = self.metrics.get("Номеров со спорным выбором КН", 0)
+            summary["Составных помещений записано"] = self.metrics.get("Составных помещений записано", 0)
         if quiet_api_enabled(self.cfg):
             summary.update({
                 "Временных ошибок API": self.metrics.get("Временных ошибок API", 0),
@@ -7394,8 +7535,20 @@ class ParserWorker(threading.Thread):
         self.metrics["КН без номеров уже в Excel"] = 0
         strict_street = bool(self.cfg.get("strict_street_match", False))
         strict_house = bool(self.cfg.get("strict_house_match", True))
+        compound_rows = []
+        for row in rows:
+            address = row["text"].removesuffix(" " + row["cad"])
+            unit = extract_compound_unit(address)
+            if unit and row["api_type"] == "FLAT" and compound_house_matches(
+                    house, address, strict_street=strict_street):
+                compound_rows.append({**row, "compound_unit": unit})
+        if compound_rows:
+            self.process_compound_candidates(compound_rows, house, house, quiet=True, save_each=True)
+        compound_cads = {row["cad"] for row in compound_rows}
         seen = set()
         for row in rows:
+            if row["cad"] in compound_cads:
+                continue
             if not self.wait_control():
                 raise StopRequested("Остановка при обработке объектов без номеров")
             cad = row["cad"]
@@ -7500,6 +7653,12 @@ class ParserWorker(threading.Thread):
                 return
             try:
                 candidates = self.collect_house_candidates(house_address)
+                compound_rows = [candidate for candidate in candidates if candidate.get("compound_unit")]
+                if compound_rows:
+                    before = self.metrics.get("Составных помещений записано", 0)
+                    self.process_compound_candidates(compound_rows, house_address, house_address, quiet=False)
+                    total_added += self.metrics.get("Составных помещений записано", 0) - before
+                    candidates = [candidate for candidate in candidates if not candidate.get("compound_unit")]
                 self.log(f"  Голый адрес, страница {page_no}: кандидатов без 'кв' найдено {len(candidates)}")
                 for cand in candidates:
                     if not self.wait_control():
@@ -7599,6 +7758,11 @@ class ParserWorker(threading.Thread):
             # игнорируем все строки с кв/пом/№ и также строки вида "д 7, 7".
             # Оставляем только голые объекты дома: здание, участок, помещение без номера.
             checked_text = full_normalize_unit_address(text) if self.is_full_info_mode() else text
+            unit = extract_compound_unit(checked_text)
+            if unit and compound_house_matches(house_address, checked_text, strict_street=bool(self.cfg.get("strict_street_match", False))):
+                seen.add(cad)
+                candidates.append({**row, "compound_unit": unit, "row_no": len(candidates)})
+                continue
             if has_unit_marker(checked_text) or has_extra_trailing_unit_without_marker(checked_text, extract_house_no(house_address)):
                 continue
             if not house_address_matches(house_address, checked_text, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True))):
@@ -8876,6 +9040,95 @@ class ParserWorker(threading.Thread):
                               strict_house=bool(self.cfg.get("strict_house_match", True)),
                               full=self.is_full_info_mode())
 
+    def process_compound_candidates(self, candidates: list[dict[str, Any]], house: str,
+                                    search_address: str, *, quiet: bool, save_each: bool = False) -> bool:
+        """Verify and save compound premises independently of ordinary numbered candidates."""
+        assert self.excel is not None
+        strict_street = bool(self.cfg.get("strict_street_match", False))
+        saved = set(getattr(self, "processed_cadastrals", set()))
+        # Excel may have been saved immediately before a checkpoint interruption.
+        for sheet_name in ("Данные", "Полные сведения"):
+            if sheet_name not in self.excel.wb.sheetnames:
+                continue
+            sheet = self.excel.wb[sheet_name]
+            column = get_col_by_header(sheet, 1, ["кадастровый номер"])
+            if column:
+                saved.update(str(sheet.cell(r, column).value or "") for r in range(2, sheet.max_row + 1))
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for candidate in candidates:
+            label = candidate["compound_unit"]
+            grouped.setdefault(label, {}).setdefault(candidate["cad"], candidate)
+        found = False
+        for label, by_cad in grouped.items():
+            cards = []
+            existing = []
+            for cad, candidate in by_cad.items():
+                if not self.wait_control():
+                    raise StopRequested("Остановка при обработке составного помещения")
+                if cad in saved and candidate.get("actual") is not False:
+                    existing.append(cad)
+                    continue
+                if quiet:
+                    if candidate.get("actual") is False:
+                        self.excel.append_search_result(search_address, label, cad, candidate["text"], "Пропущено", "Погашенный составной объект")
+                        continue
+                    info = self.quiet_card_for_candidate(candidate, label, house)
+                else:
+                    info = self.open_candidate_and_parse(candidate, label, search_address)
+                    self.back_to_results()
+                    if not info:
+                        self.excel.append_error(label, search_address, "Ошибка", "Не удалось открыть карточку составного помещения", cad)
+                        self.metrics["Ошибок"] = self.metrics.get("Ошибок", 0) + 1
+                        continue
+                if not info or not normalize_text(info.status).startswith("актуаль"):
+                    continue
+                if (extract_compound_unit(info.address) != label
+                        or not compound_house_matches(house, info.address, strict_street=strict_street)
+                        or is_building_or_land(info.object_type)):
+                    if quiet:
+                        raise QuietApiError("API составного помещения: карточка не подтвердила адрес или тип.")
+                    self.excel.append_disputed(search_address, label, cad, info.address, "Требуется ручная проверка",
+                                               "Карточка не подтвердила составной номер или тип объекта")
+                    self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                    continue
+                cards.append(info)
+            if existing and not cards and len(existing) == 1:
+                found = True
+                continue
+            chosen, reason = choose_oss_current_card(cards)
+            if existing or (cards and chosen is None):
+                self.excel.append_disputed(search_address, label, ", ".join(by_cad), "", "Требуется ручная проверка",
+                                           "Несколько КН составного помещения; автоматический выбор невозможен")
+                self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                continue
+            if chosen is None:
+                continue
+            chosen.flat_no = label
+            target = self.excel.full_wide_ws if self.is_full_info_mode() else self.excel.ws
+            before = target.max_row
+            try:
+                if self.is_full_info_mode():
+                    added = self.excel.append_full_object_info(chosen, search_address=search_address)
+                    self.metrics["Полных карточек"] = self.metrics.get("Полных карточек", 0) + int(added > 0)
+                else:
+                    self.write_object_rows(chosen)
+                    self.metrics["Найдено помещений/квартир"] = self.metrics.get("Найдено помещений/квартир", 0) + 1
+                if save_each:
+                    self.excel.save()
+            except Exception:
+                if target.max_row > before:
+                    target.delete_rows(before + 1, target.max_row - before)
+                self.processed_cadastrals.discard(chosen.cadastral_number)
+                raise
+            self.processed_cadastrals.add(chosen.cadastral_number)
+            saved.add(chosen.cadastral_number)
+            self.metrics["Составных помещений записано"] = self.metrics.get("Составных помещений записано", 0) + 1
+            self.excel.append_search_result(search_address, label, chosen.cadastral_number, chosen.address,
+                                           "Записан", "Составной номер сохранён целиком; " + reason)
+            found = True
+        return found
+
+
     def process_flat(self, flat_no: str, search_addresses: str | list[str]) -> None:
         assert self.page is not None
         assert self.excel is not None
@@ -8902,6 +9155,7 @@ class ParserWorker(threading.Thread):
             got_actual = False
             got_redeemed = False
             got_aux_object = False
+            got_compound = False
 
             try:
                 for variant_idx, search_address in enumerate(variants, start=1):
@@ -8931,12 +9185,34 @@ class ParserWorker(threading.Thread):
                     if not candidates:
                         continue
 
+                    if not self.is_cadastral_mode():
+                        compound_rows = [candidate for candidate in candidates if candidate.get("compound_unit")]
+                        if compound_rows:
+                            house = house_for_numbered_query(search_address, flat_no)
+                            got_compound = self.process_compound_candidates(
+                                compound_rows, house, search_address,
+                                quiet=getattr(self, "_quiet_numbered_active", False)) or got_compound
+                            candidates = [candidate for candidate in candidates if not candidate.get("compound_unit")]
+                            if not candidates:
+                                continue
+
                     if self.is_cadastral_mode():
+                        added = 0
                         for cand in candidates:
+                            cad = cand.get("cad") or ""
+                            compound = cand.get("compound_unit")
+                            if compound and cad in getattr(self, "processed_cadastrals", set()):
+                                continue
                             if self.excel:
-                                self.excel.append_cadastral_only(search_address, flat_no, cand.get("cad") or "", cand.get("text") or "", "Принят", "точное совпадение выдачи, карточка не открывалась")
-                        self.metrics["Кадастровых номеров без открытия карточек"] = self.metrics.get("Кадастровых номеров без открытия карточек", 0) + len(candidates)
-                        self.log(f"  Режим только КН: добавлено кадастровых номеров из выдачи: {len(candidates)}")
+                                self.excel.append_cadastral_only(
+                                    search_address, compound or flat_no, cad, cand.get("text") or "",
+                                    "Принят", "составной номер из выдачи, карточка не открывалась" if compound
+                                    else "точное совпадение выдачи, карточка не открывалась")
+                            if compound and cad:
+                                self.processed_cadastrals.add(cad)
+                            added += 1
+                        self.metrics["Кадастровых номеров без открытия карточек"] = self.metrics.get("Кадастровых номеров без открытия карточек", 0) + added
+                        self.log(f"  Режим только КН: добавлено кадастровых номеров из выдачи: {added}")
                         return
 
                     got_any_exact_candidate = True
@@ -8965,6 +9241,7 @@ class ParserWorker(threading.Thread):
                                 self.excel.append_disputed(search_address, flat_no, all_cads, "", "Требуется ручная проверка", reason)
                                 self.excel.append_error(flat_no, search_address, "Спорно", reason)
                                 self.metrics["Спорных результатов"] = self.metrics.get("Спорных результатов", 0) + 1
+                                self.metrics["Номеров со спорным выбором КН"] = self.metrics.get("Номеров со спорным выбором КН", 0) + 1
                                 return
                         for candidate in unique_candidates:
                             cad = candidate["cad"]
@@ -9062,6 +9339,7 @@ class ParserWorker(threading.Thread):
                             self.metrics["Спорных результатов"] = (
                                 self.metrics.get("Спорных результатов", 0) + 1
                             )
+                            self.metrics["Номеров со спорным выбором КН"] = self.metrics.get("Номеров со спорным выбором КН", 0) + 1
                             return
 
                         self.log(
@@ -9092,7 +9370,13 @@ class ParserWorker(threading.Thread):
                     # Если по этому варианту нашли точные строки, но все они погашены/не открылись,
                     # всё равно пробуем следующие варианты: иногда один формат адреса выдаёт другой актуальный КН.
 
+                if got_compound and not got_any_exact_candidate:
+                    self.log(f"  Номер {flat_no} входит в подтверждённое составное помещение; отдельный объект не заявлен.")
+                    return
                 if got_redeemed and not got_actual:
+                    if got_compound:
+                        self.log(f"  Номер {flat_no}: отдельный объект погашен, актуальное составное помещение сохранено.")
+                        return
                     self.excel.append_error(flat_no, primary_address, "Пропущено", "Найден только погашенный объект")
                     key = "Номеров пропущено (только погашенные объекты)"
                     self.metrics[key] = self.metrics.get(key, 0) + 1
@@ -9371,8 +9655,18 @@ class ParserWorker(threading.Thread):
                     ok = address_matches(search_address, text, flat_no, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)), allow_unit_without_marker=False)
             except TypeError:
                 ok = address_matches(search_address, text, flat_no, strict_street=bool(self.cfg.get("strict_street_match", False)), strict_house=bool(self.cfg.get("strict_house_match", True)))
+            compound = extract_compound_unit(text)
+            house = house_for_numbered_query(search_address, flat_no or "")
+            compound_ok = bool(compound and compound_unit_contains(compound, flat_no or "")
+                               and compound_house_matches(house, text, strict_street=bool(self.cfg.get("strict_street_match", False)))
+                               and row.get("api_type", "FLAT") == "FLAT")
+            if compound:
+                ok = compound_ok
             if ok:
                 reason = "адрес и номер помещения совпали"
+                if compound_ok:
+                    row["compound_unit"] = compound
+                    reason = "составной номер включает искомый номер; отдельная проверка КН"
                 row["priority"] = numbered_candidate_priority(text, flat_no or "", q_house)
                 row["row_no"] = len(candidates)
                 candidates.append(row)
@@ -12770,6 +13064,8 @@ class App(tk.Tk):
                 f"по номеру права {result.get('matched_by_reg')}, "
                 f"по договорам {result.get('matched_by_contract')}, "
                 f"адрес+фамилия {result.get('matched_by_address_surname')}, "
+                f"ФИО/наименование перенесено {result.get('matched_fio')}, "
+                f"совпадений без ФИО {result.get('matched_without_fio')}, "
                 f"добавлено строк {result.get('expanded_rows')}, "
                 f"неоднозначных {result.get('ambiguous')}, "
                 f"не найдено {result.get('not_found')}."
