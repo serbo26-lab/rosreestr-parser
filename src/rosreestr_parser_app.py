@@ -42,8 +42,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 
-APP_TITLE = "Парсер Росреестра — V1.5"
-APP_VERSION_CODE = 15
+APP_TITLE = "Парсер Росреестра — V2.0"
+APP_VERSION_CODE = 20
 
 REQUIRED_HEADERS = [
     "Номер помещения (обяз.)",
