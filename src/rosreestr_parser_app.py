@@ -2806,7 +2806,9 @@ API_TYPE_SHARE_MARKER = "Источник: вид права Росреестр�
 API_UNKNOWN_SHARE_MARKER = "Источник: Росреестр API; доля не установлена"
 API_OLD_SHARE_MARKER = "Источник: старый реестр (API не подтвердило долю)"
 API_CALCULATED_SHARE_MARKER = "Источник: расчётный остаток; не подтверждён Росреестром API"
-API_SHARE_ORIGINS = (API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER, API_CALCULATED_SHARE_MARKER)
+API_TECHNICAL_SHARE_MARKER = "Источник: техническая доля; право собственности не подтверждено"
+TECHNICAL_SHARE_WARNING = "Отсутствуют сведения о зарегистрированных правах. Доля 1/1 техническая, учитывает всю площадь помещения и не подтверждает право собственности."
+API_SHARE_ORIGINS = (API_SHARE_MARKER, API_TYPE_SHARE_MARKER, API_UNKNOWN_SHARE_MARKER, API_OLD_SHARE_MARKER, API_CALCULATED_SHARE_MARKER, API_TECHNICAL_SHARE_MARKER)
 QUIET_OBJECT_TYPES = {
     "002001001000": "Земельный участок",
     "002001002000": "Здание",
@@ -3346,7 +3348,7 @@ def quiet_oss_share_rows(rights: list[RightInfo]) -> tuple[list[RightInfo], str]
 
     rows = list(rights)
     if not rows:
-        return [RightInfo(".", ".", "", api_share=".", share_source="unknown")], "Отсутствуют сведения о зарегистрированных правах."
+        return [RightInfo(".", ".", "", api_share="1/1", share_source="technical")], TECHNICAL_SHARE_WARNING
 
     # The joint flag in the export represents the whole object, not joint
     # ownership of a fractional share. Keep the registered right type intact.
@@ -3403,7 +3405,7 @@ def api_verified_share_cell(ws, row_idx: int, share_col: int | None) -> bool:
 
 def record_transferred_api_share(cell) -> None:
     """An old share filling an unknown API share must not become a verified API share."""
-    if cell.comment and cell.comment.text.startswith((API_UNKNOWN_SHARE_MARKER, API_CALCULATED_SHARE_MARKER)):
+    if cell.comment and cell.comment.text.startswith((API_UNKNOWN_SHARE_MARKER, API_CALCULATED_SHARE_MARKER, API_TECHNICAL_SHARE_MARKER)):
         from openpyxl.comments import Comment
         previous = cell.comment.text
         cell.comment = Comment(API_OLD_SHARE_MARKER + "\n" + previous, "RosreestrParser")
@@ -3907,6 +3909,12 @@ def append_share_sum_warnings(ws, header_row: int, cols: dict[str, int | None], 
             continue
         api_group = any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items)
         if api_group:
+            technical_rows = [r for r, _f, _raw, _j in items
+                              if api_share_origin(ws, r, share_col) == API_TECHNICAL_SHARE_MARKER]
+            if technical_rows:
+                ambiguous.append([", ".join(map(str, technical_rows)), flat, "", "", TECHNICAL_SHARE_WARNING, ""])
+                highlight_reconcile_rows(ws, technical_rows, share_col=share_col, reason=TECHNICAL_SHARE_WARNING)
+                warning_count += 1
             calculated_rows = [r for r, _f, _raw, _j in items
                                if api_share_origin(ws, r, share_col) == API_CALCULATED_SHARE_MARKER]
             if calculated_rows:
@@ -4794,6 +4802,10 @@ def build_reconcile_validation_rows(ws, header_row: int, cols: dict[str, int | N
             if any(api_share_origin(ws, r, share_col) for r, _f, _raw, _j in items):
                 joint_flags = [j for _r, _f, _raw, j in items]
                 row_text = ", ".join(str(r) for r, _f, _raw, _j in items)
+                technical_rows = [r for r, _f, _raw, _j in items
+                                  if api_share_origin(ws, r, share_col) == API_TECHNICAL_SHARE_MARKER]
+                if technical_rows:
+                    add("Предупреждение", ", ".join(map(str, technical_rows)), "Доля", TECHNICAL_SHARE_WARNING)
                 calculated_rows = [r for r, _f, _raw, _j in items
                                    if api_share_origin(ws, r, share_col) == API_CALCULATED_SHARE_MARKER]
                 if calculated_rows:
@@ -5190,6 +5202,13 @@ def reconcile_registries(
                     ws.cell(row_idx + 1, c).value = v
                 copy_api_share_origin(ws, row_idx, row_idx + 1, cols.get("share"))
             target_rows = [row_idx + i for i in range(len(chosen))]
+            if api_share_origin(ws, row_idx, cols.get("share")) == API_TECHNICAL_SHARE_MARKER:
+                # A whole-area placeholder is not an individual owner's share.
+                from openpyxl.comments import Comment
+                for target_row in target_rows:
+                    cell = ws.cell(target_row, cols["share"])
+                    cell.value = "."
+                    cell.comment = Comment(API_UNKNOWN_SHARE_MARKER + "\nТехническая доля 1/1 не распределяется между старыми правообладателями; требуется подтверждение долей.", "RosreestrParser")
             stats["expanded_rows"] += max(0, len(chosen) - 1)
         else:
             target_rows = [row_idx]
@@ -6488,6 +6507,8 @@ class ExcelOutput:
             origin = api_share_origin(self.ws, row_idx, get_col_by_header(self.ws, 1, ["доля"]))
             if origin == API_CALCULATED_SHARE_MARKER:
                 self.append_validation("Предупреждение", "Данные", row_idx, "Доля", "Расчётный остаток не подтверждён Росреестром API; требуется проверка.")
+            elif origin == API_TECHNICAL_SHARE_MARKER:
+                self.append_validation("Предупреждение", "Данные", row_idx, "Доля", TECHNICAL_SHARE_WARNING)
             elif origin and frac is None:
                 message = ("Отсутствуют сведения о зарегистрированных правах." if not reg or reg == "."
                            else "Не удалось подтвердить размер зарегистрированной доли; требуется проверка.")
@@ -6588,7 +6609,8 @@ class ExcelOutput:
                 source = values["_api_share_source"]
                 marker = (API_SHARE_MARKER if source in {"api", "api-conflict"} else
                           API_TYPE_SHARE_MARKER if source in {"type", "joint-conflict"} else
-                          API_CALCULATED_SHARE_MARKER if source == "calculated" else API_UNKNOWN_SHARE_MARKER)
+                          API_CALCULATED_SHARE_MARKER if source == "calculated" else
+                          API_TECHNICAL_SHARE_MARKER if source == "technical" else API_UNKNOWN_SHARE_MARKER)
                 raw_part = values.get("_api_part_text")
                 if raw_part is not None:
                     marker += "\nИсходное значение part: " + (raw_part.strip() or "(пусто)")

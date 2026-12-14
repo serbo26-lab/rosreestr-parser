@@ -228,7 +228,7 @@ class TestQuietExcel(unittest.TestCase):
             w.write_object_rows(parse(card(rights=[])))
             self.assertEqual(w.metrics["Спорных результатов"], 1)
             self.assertEqual(w.excel.disputed_ws.max_row - 1, 1)
-            self.assertEqual(w.excel.ws["E2"].value, ".")
+            self.assertEqual(w.excel.ws["E2"].value, "1/1")
             self.assertEqual(w.metrics.get("Ошибок", 0), 0)
 
     def write(self, folder, rights):
@@ -351,11 +351,43 @@ class TestQuietExcel(unittest.TestCase):
             finally:
                 log_wb.close()
 
-    def test_no_rights_is_unknown_not_confirmed_one(self):
+    def test_no_rights_has_technical_whole_area_share(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = self.write(folder, [])
+            wb = load_workbook(path)
+            ws = wb["Данные"]
+            self.assertEqual(ws["E2"].value, "1/1")
+            self.assertEqual(ws["B2"].value, 45.5)
+            self.assertEqual(ws["G2"].value, ".")
+            self.assertFalse(ws["H2"].value)
+            self.assertEqual(ws["I2"].value, ".")
+            self.assertFalse(ws["D2"].value)
+            self.assertTrue(ws["E2"].comment.text.startswith(app.API_TECHNICAL_SHARE_MARKER))
+            self.assertFalse(app.api_verified_share_cell(ws, 2, 5))
+            self.assertTrue(ws["E2"].fill.fgColor.rgb.endswith("FFF2CC"))
+            cols = app.get_new_header_columns(ws, 1)
+            self.assertTrue(any(app.TECHNICAL_SHARE_WARNING in row[-1] for row in app.build_reconcile_validation_rows(ws, 1, cols)))
+            wb.close()
+
+    def test_registered_right_unknown_fraction_stays_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(Path(tmp), [right(None)])
+            wb = load_workbook(path)
+            ws = wb["Данные"]
+            self.assertEqual(ws["E2"].value, ".")
+            self.assertTrue(ws["E2"].comment.text.startswith(app.API_UNKNOWN_SHARE_MARKER))
+            self.assertNotEqual(ws["G2"].value, ".")
+            wb.close()
+
+    def test_technical_share_can_be_replaced_by_old_document_share(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write(Path(tmp), [])
             wb = load_workbook(path)
-            self.assertEqual(wb["Данные"]["E2"].value, ".")
+            ws = wb["Данные"]
+            self.assertFalse(app.api_verified_share_cell(ws, 2, 5))
+            app.record_transferred_api_share(ws["E2"])
+            self.assertTrue(ws["E2"].comment.text.startswith(app.API_OLD_SHARE_MARKER))
             wb.close()
 
 
