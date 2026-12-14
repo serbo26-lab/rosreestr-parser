@@ -76,7 +76,9 @@ class TestQuietMapping(unittest.TestCase):
             self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "parser_mode": mode}))
         self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "include_unnumbered_house_objects": True}))
         self.assertFalse(app.quiet_api_enabled({"parser_mode": "cadastral", "quiet_api_mode": True, "include_unnumbered_house_objects": True}))
-        self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "oss_export_format": "roskvartal"}))
+        self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "oss_export_format": "roskvartal"}))
+        self.assertTrue(app.quiet_api_enabled({"quiet_api_mode": True, "oss_export_format": "roskvartal", "include_unnumbered_house_objects": True}))
+        self.assertFalse(app.quiet_api_enabled({"quiet_api_mode": True, "oss_export_format": "unsupported"}))
 
     def test_separate_progress(self):
         w = worker_shell()
@@ -84,6 +86,10 @@ class TestQuietMapping(unittest.TestCase):
         w.cfg["quiet_api_mode"] = False
         self.assertNotEqual(quiet, w.build_progress_path(Path("synthetic"), QUERY, 1, 10))
         self.assertIn("quiet", quiet.name)
+        w.cfg.update(quiet_api_mode=True, oss_export_format="roskvartal")
+        ros_quiet = w.build_progress_path(Path("synthetic"), QUERY, 1, 10)
+        self.assertNotEqual(quiet, ros_quiet)
+        self.assertIn("roskvartal", ros_quiet.name)
 
     def test_search_valid_empty_and_malformed(self):
         self.assertEqual(app.quiet_api_search_rows([]), [])
@@ -209,6 +215,124 @@ class TestQuietTransport(unittest.TestCase):
         w.process_flat("8", QUERY)
         self.assertEqual(w.quiet_request.call_count, 1)
         self.assertEqual(w.excel.append_cadastral_only.call_count, 1)
+
+
+class TestQuietRoskvartal(unittest.TestCase):
+    def make_output(self, folder, rights):
+        w = worker_shell()
+        w.cfg["oss_export_format"] = "roskvartal"
+        path = folder / "result_synthetic.xlsx"
+        w.excel = app.ExcelOutput(ROOT / "template_roskvartal.xlsx", path, w.log, export_format="roskvartal")
+        w.write_object_rows(parse(card(rights=rights)))
+        w.excel.save()
+        return path, w
+
+    def test_export_fractions_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, w = self.make_output(Path(tmp), [right("1/4"), right("3/4", R2)])
+            wb = load_workbook(path)
+            self.assertEqual(wb.sheetnames, ["Roskvartal"])
+            ws = wb.active
+            self.assertEqual([c.value for c in ws[1]], app.ROSKVARTAL_HEADERS)
+            self.assertEqual([ws["F2"].value, ws["F3"].value], ["1/4", "3/4"])
+            self.assertTrue(ws["F2"].comment.text.startswith(app.API_SHARE_MARKER))
+            log = load_workbook(w.excel.log_path)
+            self.assertEqual(wb.properties.identifier, log.properties.identifier)
+            self.assertEqual(log["Данные"]["C2"].value, C1)
+            self.assertTrue(log["Данные"]["E2"].comment.text.startswith(app.API_SHARE_MARKER))
+            log.close(); wb.close()
+            w.excel = app.ExcelOutput(ROOT / "template_roskvartal.xlsx", path, w.log, append_existing=True, export_format="roskvartal")
+            self.assertEqual(w.excel.ws.max_row, 3)
+            self.assertEqual(w.excel.ws["E2"].value, "1/4")
+            self.assertTrue(w.excel.ws["E2"].comment.text.startswith(app.API_SHARE_MARKER))
+            w.excel.save()
+            wb = load_workbook(path)
+            self.assertEqual(wb.active.max_row, 3)
+            wb.close()
+
+    def test_technical_unknown_and_calculated_export(self):
+        for rights, share, marker in [([], "1", app.API_TECHNICAL_SHARE_MARKER), ([right(None)], None, app.API_UNKNOWN_SHARE_MARKER), ([right("1/4"), right(None, R2)], "3/4", app.API_CALCULATED_SHARE_MARKER)]:
+            with self.subTest(share=share), tempfile.TemporaryDirectory() as tmp:
+                path, _ = self.make_output(Path(tmp), rights)
+                wb = load_workbook(path)
+                ws = wb.active
+                cell = ws.cell(ws.max_row, 6)
+                self.assertEqual(cell.value, share)
+                self.assertTrue(cell.comment.text.startswith(marker))
+                self.assertTrue(cell.fill.fgColor.rgb.endswith("FFF2CC"))
+                if not rights:
+                    self.assertIsNone(ws["G2"].value)
+                    self.assertEqual(ws["H2"].value, ".")
+                wb.close()
+
+    def test_reconcile_joint_and_protected_shares(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path, w = self.make_output(folder, [right("1/4"), right("3/4", R2)])
+            old = folder / "synthetic_old.xlsx"
+            wb = Workbook()
+            wb.active.append(["Номер помещения", "ФИО", "Сведения о праве", "Доля"])
+            wb.active.append(["8", "Примеров Тест Тестович", "Собственность № " + R1, "1/2"])
+            wb.active.append(["8", "Образцова Тест Тестовна", "Собственность № " + R2, "1/2"])
+            wb.save(old); wb.close()
+            output = folder / "matched_synthetic.xlsx"
+            stats = app.reconcile_registries(path, old, output, export_format="roskvartal")
+            self.assertEqual(stats["matched_fio"], 2)
+            wb = load_workbook(output)
+            self.assertEqual([wb.active["F2"].value, wb.active["F3"].value], ["1/4", "3/4"])
+            self.assertTrue(wb.active["F2"].comment.text.startswith(app.API_SHARE_MARKER))
+            self.assertNotEqual(wb.active["D2"].value, ".")
+            wb.close()
+            # Joint ownership remains a single import row, with the original rows in the log.
+            w.excel = app.ExcelOutput(ROOT / "template_roskvartal.xlsx", path, w.log, export_format="roskvartal")
+            w.write_object_rows(parse(card(rights=[right(None, kind="Общая совместная собственность"), right(None, kind="Общая совместная собственность")])))
+            w.excel.ws["I2"] = "Примеров"; w.excel.ws["I3"] = "Образцова"
+            w.excel.save()
+            wb = load_workbook(path)
+            self.assertEqual(wb.active.max_row, 2)
+            self.assertEqual(wb.active["D2"].value, "Примеров, Образцова")
+            self.assertEqual(wb.active["F2"].value, "1")
+            self.assertTrue(wb.active["F2"].comment.text.startswith(app.API_TYPE_SHARE_MARKER))
+            wb.close()
+
+    def test_standalone_validation_retains_technical_warning_and_joint_sum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path, w = self.make_output(folder, [])
+            checked = folder / "checked_synthetic.xlsx"
+            app.validate_existing_registry_excel(path, checked)
+            wb = load_workbook(checked)
+            self.assertTrue(any(app.TECHNICAL_SHARE_WARNING in str(c.value) for row in wb["Проверка"] for c in row))
+            wb.close()
+            path, w = self.make_output(folder, [right(None, kind="Общая совместная собственность"), right(None, kind="Общая совместная собственность")])
+            app.validate_existing_registry_excel(path, checked)
+            wb = load_workbook(checked)
+            self.assertFalse(any("Сумма долей по помещению" in str(c.value) for row in wb["Проверка"] for c in row))
+            wb.close()
+
+    def test_empty_result_and_missing_or_changed_companion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "result_synthetic.xlsx"
+            w = worker_shell()
+            w.excel = app.ExcelOutput(ROOT / "template_roskvartal.xlsx", path, w.log, export_format="roskvartal")
+            w.excel.save()
+            wb = load_workbook(path)
+            self.assertEqual(wb.sheetnames, ["Roskvartal"])
+            self.assertTrue(app.restore_roskvartal_data(wb, path))
+            self.assertEqual(wb["Данные"].max_row, 1)
+            wb.close()
+            path, w = self.make_output(folder, [right("1/1")])
+            wb = load_workbook(path)
+            wb.active["F2"] = "1/2"
+            with self.assertRaises(ValueError):
+                app.restore_roskvartal_data(wb, path)
+            wb.close()
+            w.excel.log_path.unlink()
+            wb = load_workbook(path)
+            with self.assertRaises(ValueError):
+                app.restore_roskvartal_data(wb, path)
+            wb.close()
 
 
 class TestQuietExcel(unittest.TestCase):

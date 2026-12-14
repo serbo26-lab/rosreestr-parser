@@ -1034,6 +1034,11 @@ def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[s
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     result_sheets = set(result_sheets or RESULT_SHEETS)
+    roskvartal_export = result_sheets == {"Roskvartal"}
+    if roskvartal_export:
+        from uuid import uuid4
+        wb.properties.identifier = "rosreestr-parser:roskvartal:" + uuid4().hex
+        keep_empty_result = {"Roskvartal"}
     log_path = log_path or build_log_output_path(output_path, log_kind)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1047,8 +1052,10 @@ def save_result_and_log_workbooks(wb, output_path: Path, *, result_sheets: set[s
 
     log_wb = workbook_copy(wb)
     log_sheets = {name for name in (set(log_wb.sheetnames) - result_sheets) if worksheet_has_data(log_wb[name])}
+    if roskvartal_export and "Данные" in log_wb.sheetnames:
+        log_sheets.add("Данные")
     if log_sheets:
-        remove_sheets_except(log_wb, log_sheets, fallback_name="Лог")
+        remove_sheets_except(log_wb, log_sheets, fallback_name="Лог", keep_empty={"Данные"} if roskvartal_export else None)
         if atomic:
             atomic_save_workbook(log_wb, log_path)
         else:
@@ -2861,7 +2868,7 @@ def quiet_api_enabled(cfg: dict[str, Any]) -> bool:
         cfg.get("quiet_api_mode") is True
         and mode in {"oss", "cadastral", "full"}
         and (mode in {"oss", "full"} or not cfg.get("include_unnumbered_house_objects", False))
-        and (mode != "oss" or str(cfg.get("oss_export_format") or "burmistr") == "burmistr")
+        and (mode != "oss" or str(cfg.get("oss_export_format") or "burmistr") in {"burmistr", "roskvartal"})
     )
 
 
@@ -4557,6 +4564,9 @@ def build_roskvartal_sheet_from_data(wb, *, source_sheet: str = "Данные", 
             "patr": str(get(col_patr) or "").strip(),
             "type": str(get(col_type) or full_type_by_cad.get(str(get(col_cad) or "").strip(), "")).strip(),
             "right_type": str(get(col_right_type) or "").strip(),
+            "share_comment": ws.cell(r, col_share).comment if col_share else None,
+            "share_origin": api_share_origin(ws, r, col_share),
+            "share_fill": ws.cell(r, col_share).fill if col_share else None,
         })
 
     if target_sheet in wb.sheetnames:
@@ -4583,10 +4593,15 @@ def build_roskvartal_sheet_from_data(wb, *, source_sheet: str = "Данные", 
 
     used_row_ids: set[int] = set()
     output_rows: list[list[Any]] = []
+    output_sources: list[list[dict[str, Any]]] = []
 
-    def append_ros_row(base: dict[str, Any], fio: str, org: str, share: str, doc_type: str | None = None) -> None:
+    def append_ros_row(base: dict[str, Any], fio: str, org: str, share: str, doc_type: str | None = None, sources: list[dict[str, Any]] | None = None) -> None:
         flat_key = clean_unit_number(base.get("flat")) or str(base.get("flat") or "").upper()
         unique = "да" if len(distinct_cads_by_flat.get(flat_key, set())) > 1 else "нет"
+        output_sources.append(sources or [base])
+        if doc_type is None and base.get("reg") == "." and base.get("share_origin") in {API_TECHNICAL_SHARE_MARKER, API_CALCULATED_SHARE_MARKER}:
+            # No confirmed document: do not label a placeholder as an old contract.
+            doc_type = ""
         output_rows.append([
             base.get("flat") or ".",
             base.get("area") or ".",
@@ -4594,7 +4609,7 @@ def build_roskvartal_sheet_from_data(wb, *, source_sheet: str = "Данные", 
             fio or ".",
             org or "",
             share,
-            doc_type or roskvartal_document_type(base),
+            roskvartal_document_type(base) if doc_type is None else doc_type,
             base.get("reg") or ".",
             base.get("date") or "",
             "",
@@ -4624,7 +4639,7 @@ def build_roskvartal_sheet_from_data(wb, *, source_sheet: str = "Данные", 
                 fio_parts.append(fio)
             if org:
                 org_parts.append(org)
-        append_ros_row(base, ", ".join(fio_parts) if fio_parts else ".", ", ".join(org_parts), "1", "Общая совместная собственность")
+        append_ros_row(base, ", ".join(fio_parts) if fio_parts else ".", ", ".join(org_parts), "1", "Общая совместная собственность", sources=group)
 
     for row in rows:
         if int(row["row_idx"]) in used_row_ids:
@@ -4638,6 +4653,99 @@ def build_roskvartal_sheet_from_data(wb, *, source_sheet: str = "Данные", 
             cell.value = val
             if c_idx in {1, 8, 9}:
                 cell.number_format = "@"
+        from openpyxl.comments import Comment
+        sources = output_sources[r_idx - 2]
+        comments = list(dict.fromkeys(source["share_comment"].text for source in sources if source["share_comment"]))
+        if comments:
+            out.cell(r_idx, 6).comment = Comment("\n\n".join(comments), "RosreestrParser")
+        for source in sources:
+            fill = source["share_fill"]
+            if fill is not None and fill.patternType == "solid" and str(fill.fgColor.rgb).endswith("FFF2CC"):
+                for cell in out[r_idx]:
+                    cell.fill = copy(fill)
+                break
+
+
+def restore_roskvartal_data(wb, input_path: Path) -> bool:
+    """Recover the lossless source from its paired log, not from import-only columns."""
+    if "Roskvartal" not in wb.sheetnames or "Данные" in wb.sheetnames:
+        return False
+    from openpyxl import Workbook, load_workbook
+    tag = wb.properties.identifier
+    tagged = isinstance(tag, str) and tag.startswith("rosreestr-parser:roskvartal:")
+    headers = REQUIRED_HEADERS + ROSKVARTAL_INTERNAL_DATA_HEADERS
+
+    def projection(ws):
+        return [tuple(str(ws.cell(r, c).value or "") for c in range(1, len(ROSKVARTAL_HEADERS) + 1))
+                for r in range(1, ws.max_row + 1)]
+
+    candidates = dict.fromkeys(build_log_output_path(input_path, kind) for kind in ("result", "matched"))
+    matches = []
+    for path in candidates:
+        if not path.exists():
+            continue
+        with_log = load_workbook(path)
+        try:
+            if tagged and with_log.properties.identifier != tag:
+                continue
+            if "Данные" not in with_log.sheetnames:
+                continue
+            source = with_log["Данные"]
+            by_header = {normalize_text(cell.value): cell.column for cell in source[1] if cell.value}
+            if not all(normalize_text(h) in by_header for h in headers):
+                continue
+            tmp = Workbook()
+            tmp.active.title = "Данные"
+            dst = tmp.active
+            for c, header in enumerate(headers, 1):
+                for r in range(1, source.max_row + 1):
+                    old = source.cell(r, by_header[normalize_text(header)])
+                    new = dst.cell(r, c, old.value)
+                    new.number_format = old.number_format
+                    new.fill = copy(old.fill)
+                    if old.comment:
+                        new.comment = copy(old.comment)
+            build_roskvartal_sheet_from_data(tmp)
+            if projection(tmp["Roskvartal"]) == projection(wb["Roskvartal"]):
+                if "Здания и участки" in with_log.sheetnames:
+                    aux = tmp.create_sheet("Здания и участки")
+                    for row in with_log["Здания и участки"].iter_rows():
+                        for old in row:
+                            cell = aux.cell(old.row, old.column, old.value)
+                            cell.number_format = old.number_format
+                            cell.fill = copy(old.fill)
+                            if old.comment:
+                                cell.comment = copy(old.comment)
+                matches.append(tmp)
+            else:
+                tmp.close()
+        finally:
+            with_log.close()
+    if len(matches) != 1:
+        for tmp in matches:
+            tmp.close()
+        raise ValueError("Roskvartal: нужен соответствующий исходному результату log-файл с листом «Данные». Не изменяйте импортный лист отдельно от служебного файла.")
+    tmp = matches[0]
+    dst = wb.create_sheet("Данные", 0)
+    for row in tmp["Данные"].iter_rows():
+        for old in row:
+            cell = dst.cell(old.row, old.column, old.value)
+            cell.number_format = old.number_format
+            cell.fill = copy(old.fill)
+            if old.comment:
+                cell.comment = copy(old.comment)
+    if "Здания и участки" in tmp.sheetnames and "Здания и участки" not in wb.sheetnames:
+        aux = wb.create_sheet("Здания и участки")
+        for row in tmp["Здания и участки"].iter_rows():
+            for old in row:
+                cell = aux.cell(old.row, old.column, old.value)
+                cell.number_format = old.number_format
+                cell.fill = copy(old.fill)
+                if old.comment:
+                    cell.comment = copy(old.comment)
+    tmp.close()
+    wb.active = wb.index(dst)
+    return True
 
 
 def append_sheet_rows(wb, name: str, headers: list[str], rows: list[list[Any]]) -> None:
@@ -4935,6 +5043,7 @@ def reconcile_registries(
             surname_by_flat.setdefault(rec.flat_no.upper(), []).append(rec)
 
     wb = load_workbook(new_path)
+    restore_roskvartal_data(wb, new_path)
 
     split_old_search_result_sheets(wb)
 
@@ -5352,7 +5461,7 @@ def reconcile_registries(
         result_sheets = {"Roskvartal"}
     else:
         result_sheets = RESULT_SHEETS
-    log_path = save_result_and_log_workbooks(wb, output_path, result_sheets=result_sheets, log_kind="matched")
+    log_path = save_result_and_log_workbooks(wb, output_path, result_sheets=result_sheets, log_kind="matched", atomic=result_sheets == {"Roskvartal"})
     return {"old_records": len(old_records), **stats, "output": str(output_path), "log_output": str(log_path)}
 
 
@@ -5365,6 +5474,8 @@ def validate_existing_registry_excel(input_path: Path, output_path: Path) -> dic
     from openpyxl import load_workbook
 
     wb = load_workbook(input_path)
+    restore_roskvartal_data(wb, input_path)
+    roskvartal_input = "Roskvartal" in wb.sheetnames
     ws, header_row = find_new_data_sheet(wb)
     cols = get_new_header_columns(ws, header_row)
 
@@ -5428,7 +5539,7 @@ def validate_existing_registry_excel(input_path: Path, output_path: Path) -> dic
         frac = parse_fraction_share(share)
         if share and share != "." and frac is None:
             add_check("Ошибка", ws.title, row_idx, "Доля", f"Некорректный формат доли: {share}")
-        if flat and flat != ".":
+        if not roskvartal_input and flat and flat != ".":
             flat_groups.setdefault(flat.upper(), []).append((row_idx, frac, share))
 
         if cad and cad != ".":
@@ -5460,6 +5571,10 @@ def validate_existing_registry_excel(input_path: Path, output_path: Path) -> dic
     except Exception as e:
         add_check("Предупреждение", ws.title, "", "Доля", f"Не удалось проверить суммы долей: {e}")
 
+    if roskvartal_input:
+        for _now, level, sheet, row, field, message in build_reconcile_validation_rows(ws, header_row, cols):
+            if field == "Доля":
+                add_check(level, sheet, row, field, message)
     for reg_key, people in reg_to_people.items():
         if len(people) > 1:
             add_check("Предупреждение", ws.title, "", "Номер регистрации", f"Один номер права встречается у разных ФИО: {reg_key}; {', '.join(sorted(people)[:5])}")
@@ -5856,6 +5971,8 @@ class ExcelOutput:
 
         if append_existing and output_path.exists():
             self.wb = load_workbook(output_path)
+            if self.export_format == "roskvartal":
+                restore_roskvartal_data(self.wb, output_path)
             self.ws = self.wb.active
             if quiet_unnumbered_atomic and export_format == "burmistr":
                 # Old numbered quiet results may contain only the auxiliary sheet.
@@ -5870,6 +5987,18 @@ class ExcelOutput:
             self.ws = self.wb.active
             self.ws.title = "Данные"
 
+        if self.export_format == "roskvartal":
+            # The import template has different headers, including duplicate names.
+            # Collect canonical rows in a clean sheet and project only on export.
+            if not append_existing:
+                for sheet in list(self.wb.worksheets):
+                    self.wb.remove(sheet)
+                self.ws = self.wb.create_sheet("Данные", 0)
+            elif "Данные" in self.wb.sheetnames:
+                self.ws = self.wb["Данные"]
+            else:
+                raise ValueError("Roskvartal: отсутствует исходный лист «Данные» для продолжения.")
+            self.wb.active = self.wb.index(self.ws)
         self.ws.title = self.ws.title or "Данные"
         self._seen_cadastral: set[str] = set()
         self._seen_reg_keys: set[tuple[str, str]] = set()
@@ -6644,7 +6773,7 @@ class ExcelOutput:
         else:
             result_sheets = RESULT_SHEETS
         self.log_path = save_result_and_log_workbooks(self.wb, self.output_path, result_sheets=result_sheets, log_kind="result",
-                                                     atomic=self.export_format == "full" or (self.export_format == "snt" and self.wb.properties.identifier in {SNT_QUIET_WORKBOOK_MARKER, GSK_QUIET_WORKBOOK_MARKER}) or getattr(self, "quiet_unnumbered_atomic", False),
+                                                     atomic=self.export_format in {"full", "roskvartal"} or (self.export_format == "snt" and self.wb.properties.identifier in {SNT_QUIET_WORKBOOK_MARKER, GSK_QUIET_WORKBOOK_MARKER}) or getattr(self, "quiet_unnumbered_atomic", False),
                                                      keep_empty_result=FULL_RESULT_SHEETS if self.export_format == "full" else {"Данные"} if getattr(self, "quiet_unnumbered_atomic", False) else None)
 
 
@@ -6778,6 +6907,8 @@ class ParserWorker(threading.Thread):
 
         house = house_address_from_prefix(address_prefix) or address_prefix or "house"
         mode_prefix = mode if mode in {"oss", "full", "cadastral"} else "oss"
+        if mode == "oss" and str(self.cfg.get("oss_export_format") or "burmistr") == "roskvartal":
+            mode_prefix += "_roskvartal"
         if quiet_api_enabled(self.cfg):
             mode_prefix += "_quiet"
         slug = filename_slug(f"{mode_prefix}_{house}_kv_{start_flat}-{end_flat}") or f"progress_{mode_prefix}"
@@ -13764,7 +13895,7 @@ class App(tk.Tk):
         cad_path = str(cfg.get("cadastral_queue_file_path") or "").strip()
 
         if cfg.get("quiet_api_mode") and not quiet_api_enabled(cfg):
-            messagebox.showwarning(APP_TITLE, "Тихий режим доступен для ОСС/Burmistr, полных сведений и режима «Кадастровые номера» без поиска помещений без номеров. Для остальных задач выберите визуальный режим в верхней части вкладки.")
+            messagebox.showwarning(APP_TITLE, "Тихий режим доступен для ОСС (Burmistr и Roskvartal), полных сведений и режима «Кадастровые номера» без поиска помещений без номеров. Для остальных задач выберите визуальный режим в верхней части вкладки.")
             return False
         if mode == "cad_queue":
             if not cad_path:
@@ -13886,6 +14017,8 @@ class App(tk.Tk):
             slug = filename_slug(f"cad_queue_{source}") or "cad_queue"
             return self.base_dir / "state" / f"progress_{slug}.json"
         mode_prefix = mode if mode in {"oss", "full", "cadastral"} else "oss"
+        if mode == "oss" and str(cfg.get("oss_export_format") or "burmistr") == "roskvartal":
+            mode_prefix += "_roskvartal"
         if quiet_api_enabled(cfg):
             mode_prefix += "_quiet"
         slug = filename_slug(f"{mode_prefix}_{house}_kv_{start_flat}-{end_flat}") or f"progress_{mode_prefix}"
