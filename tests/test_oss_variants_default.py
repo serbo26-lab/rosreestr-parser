@@ -7,6 +7,8 @@ import json
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "rosreestr_parser_app.py"
@@ -57,6 +59,82 @@ class TestVariantsDisabledByDefault(unittest.TestCase):
             path = Path(tmp) / "config.json"
             path.write_text("{}", encoding="utf-8")
             self.assertIs(app.load_config(path)["try_address_variants"], False)
+
+    def test_snt_default_example_and_legacy_migration(self):
+        self.assertIs(app.DEFAULT_CONFIG["snt_try_address_variants"], False)
+        example = json.loads((SOURCE.parents[1] / "config.example.json").read_text(encoding="utf-8"))
+        self.assertIs(example["snt_try_address_variants"], False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"snt_try_address_variants": True,
+                                       "try_address_variants": True,
+                                       "address_variants_default_off_applied": True}), encoding="utf-8")
+            cfg = app.load_config(path)
+            self.assertIs(cfg["snt_try_address_variants"], False)
+            self.assertIs(cfg["try_address_variants"], True)
+            self.assertIs(cfg["snt_address_variants_default_off_applied"], True)
+            cfg["snt_try_address_variants"] = True
+            app.save_config(path, cfg)
+            self.assertIs(app.load_config(path)["snt_try_address_variants"], True)
+
+
+class TestParserLogActions(unittest.TestCase):
+    def shell(self, root):
+        ui = SimpleNamespace(base_dir=root, cfg={}, vars={}, snt_vars={},
+                             log_text=Mock(), snt_log_text=Mock(),
+                             clipboard_clear=Mock(), clipboard_append=Mock())
+        ui.log_text.get.return_value = "Журнал ОСС"
+        ui.snt_log_text.get.return_value = "Журнал СНТ"
+        return ui
+
+    def test_log_actions_target_only_chosen_widget(self):
+        ui = self.shell(Path("."))
+        app.App.copy_selected_log(ui, ui.snt_log_text)
+        ui.clipboard_append.assert_called_once_with("Журнал СНТ")
+        ui.snt_log_text.get.assert_called_once_with("sel.first", "sel.last")
+        app.App.copy_all_log(ui, ui.log_text)
+        ui.clipboard_append.assert_called_with("Журнал ОСС")
+        app.App.select_all_log(ui, ui.snt_log_text)
+        ui.snt_log_text.tag_add.assert_called_once_with("sel", "1.0", "end-1c")
+        ui.log_text.tag_add.assert_not_called()
+        with patch.object(app.messagebox, "askyesno", return_value=False):
+            app.App.clear_log(ui, ui.snt_log_text)
+        ui.snt_log_text.delete.assert_not_called()
+        with patch.object(app.messagebox, "askyesno", return_value=True):
+            app.App.clear_log(ui, ui.snt_log_text)
+        ui.snt_log_text.delete.assert_called_once_with("1.0", app.tk.END)
+        ui.log_text.delete.assert_not_called()
+
+    def test_save_selected_tab_utf8_and_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui = self.shell(root)
+            output_dir = root / "output"
+            output_dir.mkdir()
+            ui.snt_vars["snt_output_path"] = Mock(get=Mock(return_value="output/synthetic.xlsx"))
+            path = output_dir / "synthetic.txt"
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=str(path)) as dialog, patch.object(app.messagebox, "showinfo"):
+                app.App.save_log_txt(ui, ui.snt_log_text, "snt")
+            self.assertEqual(path.read_text(encoding="utf-8-sig"), "Журнал СНТ")
+            self.assertEqual(dialog.call_args.kwargs["initialdir"], str(output_dir))
+            self.assertTrue(dialog.call_args.kwargs["initialfile"].startswith("log_snt_"))
+            ui.log_text.get.assert_not_called()
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=""):
+                app.App.save_log_txt(ui, ui.log_text, "oss")
+            self.assertEqual(list(output_dir.glob("*.txt")), [path])
+
+    def test_empty_log_and_keyboard(self):
+        ui = self.shell(Path("."))
+        ui.snt_log_text.get.return_value = ""
+        with patch.object(app.filedialog, "asksaveasfilename") as dialog, patch.object(app.messagebox, "showinfo"):
+            app.App.save_log_txt(ui, ui.snt_log_text, "snt")
+        dialog.assert_not_called()
+        ui.select_all_log = Mock()
+        ui.copy_selected_log = Mock()
+        self.assertEqual(app.App._log_ctrl_keypress(ui, SimpleNamespace(keycode=65, widget=ui.snt_log_text)), "break")
+        ui.select_all_log.assert_called_once_with(ui.snt_log_text)
+        self.assertEqual(app.App._log_ctrl_keypress(ui, SimpleNamespace(keycode=67, widget=ui.log_text)), "break")
+        ui.copy_selected_log.assert_called_once_with(ui.log_text)
 
 
 if __name__ == "__main__":
